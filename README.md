@@ -5,8 +5,8 @@ independent inference inputs across local workers using a temporary job coordina
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
 local and distributed task execution, verified result aggregation, offline
-image classification, hardware-aware scheduling, job failure recovery, and
-predictive scheduling.
+image classification, hardware-aware and predictive scheduling, job failure
+recovery, and adaptive worker controls.
 
 ## Run locally on Windows
 
@@ -108,7 +108,9 @@ heartbeat communication fails or the reading exceeds `COMPUTESHARE_RESOURCE_MAX_
 (20 seconds by default). An entry with no received sample has `unavailable`
 freshness. GPU status reports `unavailable` when NVML or a usable NVIDIA device
 is unavailable, and `disabled` when `COMPUTESHARE_GPU_MONITORING=false`.
-The active task count shows how many local worker slots are running.
+The active task count shows how many local worker slots are running. The resource
+snapshot also reports worker availability, limits, and memory reservations. Peers
+receive the same availability in signed heartbeats.
 
 On an NVIDIA host with `nvidia-smi` on PATH, set `COMPUTESHARE_TEST_REAL_GPU=1`
 to make the resource test compare the backend's GPU name and VRAM with the driver.
@@ -405,6 +407,47 @@ attempt has expired or been replaced. Keep participating devices' clocks
 synchronized for lease and request expiry. Older completed jobs remain
 readable. Automatic takeover by a different coordinator is outside this phase.
 
+## Control resource sharing
+
+Run the worker-control endpoints from the worker computer's loopback interface.
+Pause stops new work from starting and allows active tasks to finish. Local
+submissions may wait in the bounded queue. Peers route new work to available
+workers, and workers reject new peer submissions while paused or under pressure.
+Resume clears the operator pause. Automatic throttling stays active until
+resources recover.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/v1/worker/availability` | Read worker state, reasons, limits, and reservations |
+| `POST /api/v1/worker/pause` | Stop starting new work |
+| `POST /api/v1/worker/resume` | Resume admitting work as resources allow |
+| `PATCH /api/v1/worker/limits` | Change one or more running worker limits |
+
+```powershell
+$worker = 'http://127.0.0.1:8000/api/v1/worker'
+Invoke-RestMethod -Uri "$worker/limits" -Method Patch -ContentType 'application/json' -Body (
+    @{ cpu_limit_percent = 75; concurrency = 1; min_free_ram_mib = 512; ram_budget_mib = 1024 } |
+    ConvertTo-Json
+)
+```
+
+| Live field | Startup environment setting | Default |
+| --- | --- | --- |
+| `concurrency` | `COMPUTESHARE_TASK_CONCURRENCY` | 2 |
+| `cpu_limit_percent` | `COMPUTESHARE_WORKER_CPU_LIMIT_PERCENT` | 100, which disables the CPU threshold |
+| `min_free_ram_mib` | `COMPUTESHARE_WORKER_MIN_FREE_RAM_MIB` | 128 |
+| `ram_budget_mib` | `COMPUTESHARE_WORKER_RAM_BUDGET_MIB` | Unset |
+| `min_free_vram_mib` | `COMPUTESHARE_WORKER_MIN_FREE_VRAM_MIB` | 0 |
+| `vram_budget_mib` | `COMPUTESHARE_WORKER_VRAM_BUDGET_MIB` | Unset |
+
+CPU throttling uses whole-system utilization and resumes below a lower threshold
+to reduce repeated switching. RAM and VRAM budgets cap estimated reservations for
+concurrent tasks. They use measured free memory to preserve headroom and operate
+at task admission. Set a positive VRAM headroom requirement only when the worker
+provides GPU memory telemetry. A task larger than its worker budget is rejected.
+When limits are lowered while work is running, active tasks can drain and new
+tasks use the new limits. Live changes and manual pause reset on restart.
+
 ## Test the backend
 
 ```powershell
@@ -483,6 +526,14 @@ prediction and cold-worker fallbacks, and low-memory filtering. The suite
 skipped three Compose checks and the optional GPU-provider test. The separate
 CPU/DirectML experiment verified agreement with the hardware-aware baseline.
 Cross-device LAN validation remains open.
+
+Phase 12 regression passed 46 tests on Windows. It covered manual pause and
+drain, concurrency and memory budgets, CPU-pressure routing during inference,
+and shutdown with queued work. A separate live-load check reached 100% host CPU
+utilization and verified that queued work resumed after load dropped below the
+configured 72.5% threshold and its hysteresis band. The mixed CPU/DirectML
+test passed separately. The regression skipped three Compose checks and the
+optional GPU-provider test. Cross-device LAN validation remains open.
 
 ```powershell
 docker compose up --build --wait

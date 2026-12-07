@@ -13,9 +13,11 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ValidationError
 
+from app.execution.admission import ResourceLimitError, WorkerAdmission
 from app.execution.operations import TaskResult, TaskSpec, task_output
 from app.execution.worker import COMPUTATION_FAILED
 from app.inference.registry import INFERENCE_EXIT_CODES
+from app.resource_policy import WorkerLimits
 from app.resources import ResourceMonitor
 
 logger = logging.getLogger("uvicorn.error")
@@ -99,9 +101,10 @@ async def execute_in_worker(task: TaskSpec, timeout: float, model_dir: Path, dev
 
 
 class TaskEngine:
-    def __init__(self, concurrency: int, capacity: int, timeout: float, history: int,
-                 resources: ResourceMonitor, model_dir: Path, inference_device: str):
-        self.slots = asyncio.Semaphore(concurrency)
+    def __init__(self, capacity: int, timeout: float, history: int,
+                 resources: ResourceMonitor, model_dir: Path, inference_device: Literal["cpu", "cuda", "dml"],
+                 limits: WorkerLimits, resource_max_age: float):
+        self.admission = WorkerAdmission(resources, limits, inference_device, resource_max_age)
         self.capacity = capacity
         self.timeout = timeout
         self.history = history
@@ -142,21 +145,22 @@ class TaskEngine:
     async def run(self, task: TaskSpec, record: TaskRecord, deadline: float | None = None) -> None:
         try:
             async with asyncio.timeout_at(deadline) as lease:
-                async with self.slots:
-                    record.state.status = "running"
-                    record.state.started_at = datetime.now(UTC)
-                    self.resources.active_tasks += 1
-                    started_at = monotonic()
-                    try:
-                        record.result = await execute_in_worker(
-                            task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
-                        )
-                        record.execution_seconds = monotonic() - started_at
-                    finally:
-                        self.resources.active_tasks -= 1
+                await self.admission.acquire(record.state.task_id, task)
+                record.state.status = "running"
+                record.state.started_at = datetime.now(UTC)
+                self.resources.active_tasks += 1
+                started_at = monotonic()
+                try:
+                    record.result = await execute_in_worker(
+                        task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
+                    )
+                    record.execution_seconds = monotonic() - started_at
+                finally:
+                    self.resources.active_tasks -= 1
+                    self.admission.release(record.state.task_id)
         except TimeoutError:
             self.finish(record, "timed_out", "lease_expired" if lease.expired() else "execution_timeout")
-        except TaskFailure as error:
+        except (TaskFailure, ResourceLimitError) as error:
             self.finish(record, "failed", str(error))
         except Exception:
             logger.exception("Local worker execution failed for task %s", record.state.task_id)

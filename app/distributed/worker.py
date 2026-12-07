@@ -66,6 +66,11 @@ class Worker:
             raise HTTPException(409, "Task identifier is already in use")
         if spec.timeout_seconds is not None and spec.timeout_seconds > self.engine.timeout:
             raise HTTPException(422, "Worker timeout limit exceeded")
+        rejection = self.engine.admission.permanent_rejection(spec)
+        if rejection:
+            raise HTTPException(422, rejection)
+        if not self.engine.admission.permits(spec):
+            raise HTTPException(429, "Worker is not accepting this task")
         if len(self.engine.runners) >= self.engine.capacity:
             raise HTTPException(429, "Worker queue is full")
         self.store.add_worker_task(attempt, owner, encoded, execution_id, lease_until)

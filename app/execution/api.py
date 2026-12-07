@@ -44,6 +44,9 @@ async def submit_task(request: Request, engine: TaskEngine = Depends(task_engine
         raise HTTPException(422, "Invalid task input") from None
     if task.timeout_seconds is not None and task.timeout_seconds > engine.timeout:
         raise HTTPException(422, "Requested timeout exceeds the node limit")
+    rejection = engine.admission.permanent_rejection(task)
+    if rejection:
+        raise HTTPException(422, rejection)
     if len(engine.runners) >= engine.capacity:
         raise HTTPException(429, "Task queue is full", headers={"Retry-After": "1"})
     return engine.submit(task)

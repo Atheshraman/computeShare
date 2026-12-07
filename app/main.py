@@ -27,11 +27,13 @@ from app.distributed.coordinator import Coordinator
 from app.distributed.storage import JobStore
 from app.distributed.worker import Worker, router as worker_router
 from app.execution.api import router as tasks_router
+from app.execution.control_api import router as control_router
 from app.execution.engine import TaskEngine
 from app.identity import load_node_id
 from app.inference.api import router as models_router
 from app.inference.capability import CapabilityProbe
 from app.network import Network, local_operator, router as network_router
+from app.resource_policy import WorkerLimits
 from app.resources import ResourceMonitor, router as resources_router
 
 APP_VERSION = "0.1.0"
@@ -54,6 +56,11 @@ class Settings(BaseSettings):
     resource_interval: float = Field(default=1.0, ge=0.25, le=300)
     resource_max_age: float = Field(default=20.0, ge=0.25, le=3600)
     gpu_monitoring: bool = True
+    worker_cpu_limit_percent: float = Field(default=100, ge=1, le=100)
+    worker_min_free_ram_mib: int = Field(default=128, ge=0, le=1_048_576)
+    worker_ram_budget_mib: int | None = Field(default=None, ge=1, le=1_048_576)
+    worker_min_free_vram_mib: int = Field(default=0, ge=0, le=1_048_576)
+    worker_vram_budget_mib: int | None = Field(default=None, ge=1, le=1_048_576)
     task_concurrency: int = Field(default=2, ge=1, le=16)
     task_capacity: int = Field(default=16, ge=1, le=64)
     task_timeout: float = Field(default=15, ge=0.05, le=120)
@@ -107,9 +114,18 @@ def create_app(settings: Settings) -> FastAPI:
         )
         app.state.network = network
         tasks = TaskEngine(
-            settings.task_concurrency, settings.task_capacity, settings.task_timeout,
+            settings.task_capacity, settings.task_timeout,
             settings.task_history, resources, model_dir,
             settings.inference_device,
+            WorkerLimits(
+                concurrency=settings.task_concurrency,
+                cpu_limit_percent=settings.worker_cpu_limit_percent,
+                min_free_ram_mib=settings.worker_min_free_ram_mib,
+                ram_budget_mib=settings.worker_ram_budget_mib,
+                min_free_vram_mib=settings.worker_min_free_vram_mib,
+                vram_budget_mib=settings.worker_vram_budget_mib,
+            ),
+            settings.resource_max_age,
         )
         app.state.tasks = tasks
         try:
@@ -144,6 +160,7 @@ def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
     app.include_router(network_router)
     app.include_router(tasks_router)
+    app.include_router(control_router)
     app.include_router(jobs_router)
     app.include_router(scheduler_router)
     app.include_router(worker_router)

@@ -14,6 +14,7 @@ from app.distributed.predictive import BYTES_PER_SECOND, TrainedPredictor, featu
 from app.distributed.scheduler import SchedulerName, Workload, describe, estimate
 from app.distributed.storage import JobStore, timestamp
 from app.distributed.worker import Worker, WorkerRejected, call_worker
+from app.execution.admission import task_fits
 from app.execution.engine import ACTIVE_STATES
 from app.execution.operations import TaskSpec, task_input
 from app.network import Network
@@ -75,14 +76,21 @@ class Coordinator:
             return predictor.report
 
     def targets(self, policy: JobPolicy) -> list[tuple[UUID, Peer | None]]:
-        targets = [(self.node_id, None)] if policy.include_local else []
+        targets = []
+        if policy.include_local and self.network.resources.reading().snapshot.worker_availability.state == "available":
+            targets.append((self.node_id, None))
         if policy.use_peers and self.network.key is not None:
             targets.extend(
                 (peer.node_id, peer)
                 for peer in sorted(self.network.discovery.peers.values(), key=lambda item: item.node_id)
-                if self.network.state(peer) == "AVAILABLE"
+                if self.network.state(peer) == "AVAILABLE" and self.peer_accepts_tasks(peer.node_id)
             )
         return targets
+
+    def peer_accepts_tasks(self, node_id: UUID) -> bool:
+        reading = self.network.peer_readings.get(node_id)
+        availability = reading.resources.snapshot.worker_availability if reading else None
+        return availability is None or availability.state == "available"
 
     def submit(self, specs: list[TaskSpec], include_local: bool, use_peers: bool,
                scheduler: SchedulerName = "round_robin") -> UUID:
@@ -180,6 +188,8 @@ class Coordinator:
 
     def estimate_cost(self, spec: TaskSpec, workload: Workload, entry: ClusterResources,
                       scheduler: SchedulerName, input_bytes: int, cutoff: str) -> tuple[float | None, str | None]:
+        if entry.resources is not None and not task_fits(entry.resources.snapshot, spec):
+            return None, None
         fallback = estimate(spec, workload, entry, self.store.measured_seconds(entry.node_id, workload.key))
         if fallback is None:
             return None, None
@@ -224,11 +234,14 @@ class Coordinator:
         candidates = []
         input_bytes = len(item.spec.model_dump_json().encode())
         for index, (worker_id, peer) in enumerate(targets):
+            entry = readings[worker_id]
+            if entry.resources is not None and not task_fits(entry.resources.snapshot, item.spec):
+                continue
             seconds = None
             source = None
             if policy.scheduler in ("hardware_aware", "predictive"):
                 seconds, source = self.estimate_cost(
-                    item.spec, item.workload, readings[worker_id], policy.scheduler, input_bytes, cutoff,
+                    item.spec, item.workload, entry, policy.scheduler, input_bytes, cutoff,
                 )
                 if seconds is None:
                     continue

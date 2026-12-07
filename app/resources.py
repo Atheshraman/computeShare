@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import platform
+from collections.abc import Callable
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Request
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from app.inference.capability import CapabilityProbe, ModelCapability
+from app.resource_policy import WorkerAvailability
 
 router = APIRouter(prefix="/api/v1")
 logger = logging.getLogger("uvicorn.error")
@@ -55,6 +57,7 @@ class ResourceSnapshot(BaseModel):
     gpu: GPUResources
     active_tasks: int = Field(ge=0)
     models: list[ModelCapability] = Field(default_factory=list, max_length=64)
+    worker_availability: WorkerAvailability | None = None
 
 
 class ResourceReading(BaseModel):
@@ -78,6 +81,8 @@ class ResourceMonitor:
         self.interval = interval
         self.gpu_enabled = gpu_enabled
         self.capability_probe = capability_probe
+        self.worker_availability: Callable[[ResourceSnapshot], WorkerAvailability] | None = None
+        self.on_sample: Callable[[], None] | None = None
         self.nvml_ready = False
         self.active_tasks = 0
         self.snapshot: ResourceSnapshot | None = None
@@ -142,6 +147,8 @@ class ResourceMonitor:
     async def sample(self) -> None:
         self.snapshot = await asyncio.to_thread(self.collect)
         self.sample_clock = monotonic()
+        if self.on_sample is not None:
+            self.on_sample()
 
     async def start(self) -> None:
         await self.sample()
@@ -169,7 +176,13 @@ class ResourceMonitor:
 
     def reading(self) -> ResourceReading:
         assert self.snapshot is not None
-        return ResourceReading(snapshot=self.snapshot, age_seconds=monotonic() - self.sample_clock)
+        snapshot = self.snapshot
+        if self.worker_availability is not None:
+            snapshot = snapshot.model_copy(update={
+                "worker_availability": self.worker_availability(snapshot),
+                "active_tasks": self.active_tasks,
+            })
+        return ResourceReading(snapshot=snapshot, age_seconds=monotonic() - self.sample_clock)
 
 
 @router.get("/resources")
