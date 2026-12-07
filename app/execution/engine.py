@@ -3,6 +3,7 @@ import logging
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ class TaskState(BaseModel):
 class TaskRecord:
     state: TaskState
     result: TaskResult | None = None
+    on_finish: Callable[["TaskRecord"], None] | None = None
 
 
 class TaskFailure(Exception):
@@ -97,11 +99,12 @@ class TaskEngine:
         self.runners: dict[UUID, asyncio.Task] = {}
         self.finished: dict[UUID, None] = {}
 
-    def submit(self, task: TaskSpec) -> TaskState:
+    def submit(self, task: TaskSpec, *, task_id: UUID | None = None,
+               on_finish: Callable[[TaskRecord], None] | None = None) -> TaskState:
         state = TaskState(
-            task_id=uuid4(), kind=task.kind, status="queued", created_at=datetime.now(UTC),
+            task_id=task_id or uuid4(), kind=task.kind, status="queued", created_at=datetime.now(UTC),
         )
-        record = TaskRecord(state)
+        record = TaskRecord(state, on_finish=on_finish)
         self.records[state.task_id] = record
         runner = asyncio.create_task(self.run(task, record))
         self.runners[state.task_id] = runner
@@ -114,6 +117,8 @@ class TaskEngine:
         record.state.status = status
         record.state.error = error
         record.state.finished_at = datetime.now(UTC)
+        if record.on_finish is not None:
+            record.on_finish(record)
         self.finished[record.state.task_id] = None
         if len(self.finished) > self.history:
             oldest = next(iter(self.finished))

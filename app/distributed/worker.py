@@ -1,0 +1,203 @@
+import asyncio
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID, uuid4
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import AwareDatetime, BaseModel, ValidationError
+
+from app.discovery import Peer
+from app.distributed.storage import JobStore
+from app.execution.api import MAX_REQUEST
+from app.execution.engine import ACTIVE_STATES, TaskEngine
+from app.execution.operations import TaskResult, TaskSpec, task_input, task_output
+from app.network import REPLAY_WINDOW, SIGNATURE, Network
+
+ENVELOPE_HEADER = "X-ComputeShare-Worker-Request"
+Operation = Literal["submit", "status", "cancel"]
+router = APIRouter(prefix="/api/v1/worker/tasks")
+
+
+class WorkerRequest(BaseModel):
+    request_id: UUID
+    task_id: UUID
+    sender_id: UUID
+    receiver_id: UUID
+    timestamp: AwareDatetime
+    operation: Operation
+
+
+class WorkerResult(BaseModel):
+    task_id: UUID
+    status: Literal["queued", "running", "completed", "failed", "cancelled", "timed_out"]
+    error: str | None = None
+    result: TaskResult | None = None
+
+
+class Worker:
+    def __init__(self, engine: TaskEngine, store: JobStore):
+        self.engine = engine
+        self.store = store
+
+    def submit(self, task_id: UUID, owner: UUID, spec: TaskSpec) -> WorkerResult:
+        existing = self.store.worker_task(task_id)
+        encoded = spec.model_dump_json()
+        if existing is not None:
+            if existing["owner"] != str(owner) or existing["input"] != encoded:
+                raise HTTPException(409, "Worker task identifier is already in use")
+            return self.status(task_id, owner)
+        if task_id in self.engine.records:
+            raise HTTPException(409, "Task identifier is already in use")
+        if spec.timeout_seconds is not None and spec.timeout_seconds > self.engine.timeout:
+            raise HTTPException(422, "Worker timeout limit exceeded")
+        if len(self.engine.runners) >= self.engine.capacity:
+            raise HTTPException(429, "Worker queue is full")
+        self.store.add_worker_task(task_id, owner, encoded)
+        self.engine.submit(spec, task_id=task_id, on_finish=self.store.finish_worker_task)
+        return WorkerResult(task_id=task_id, status="queued")
+
+    def status(self, task_id: UUID, owner: UUID) -> WorkerResult:
+        row = self.store.worker_task(task_id)
+        if row is None or row["owner"] != str(owner):
+            raise HTTPException(404, "Worker task not found")
+        live = self.engine.records.get(task_id)
+        if live is not None and live.state.status in ACTIVE_STATES:
+            return WorkerResult(task_id=task_id, status=live.state.status)
+        return WorkerResult(
+            task_id=task_id, status=row["status"], error=row["error"],
+            result=task_output.validate_json(row["result"]) if row["result"] else None,
+        )
+
+    async def cancel(self, task_id: UUID, owner: UUID) -> WorkerResult:
+        state = self.status(task_id, owner)
+        if state.status in ACTIVE_STATES:
+            record = self.engine.records[task_id]
+            runner = self.engine.cancel(record)
+            if runner is not None:
+                await asyncio.shield(asyncio.gather(runner, return_exceptions=True))
+            return self.status(task_id, owner)
+        return state
+
+
+def signed_request(envelope: str, body: bytes) -> bytes:
+    return envelope.encode() + b"\n" + body
+
+
+async def handle(request: Request, operation: Operation, task_id: UUID | None = None) -> Response:
+    network: Network = request.app.state.network
+    worker: Worker = request.app.state.job_worker
+    header = request.headers.get(ENVELOPE_HEADER, "")
+    signature = request.headers.get(SIGNATURE, "")
+    if network.key is None or not header or len(header) > 1024 or len(signature) != 64:
+        raise HTTPException(401, "Worker authentication required")
+    payload = bytearray()
+    try:
+        async with asyncio.timeout(network.timeout):
+            async for chunk in request.stream():
+                if len(payload) + len(chunk) > (MAX_REQUEST if operation == "submit" else 0):
+                    raise HTTPException(413, "Worker input too large")
+                payload.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "Worker request timed out") from None
+    body = bytes(payload)
+    if not network.authentic(b"worker:request:", signed_request(header, body), signature):
+        raise HTTPException(401, "Worker authentication failed")
+    try:
+        envelope = WorkerRequest.model_validate_json(header)
+    except ValidationError:
+        raise HTTPException(422, "Invalid worker request") from None
+    if (
+        envelope.operation != operation or envelope.receiver_id != network.discovery.node.node_id
+        or (task_id is not None and envelope.task_id != task_id)
+        or abs((datetime.now(UTC) - envelope.timestamp).total_seconds()) > REPLAY_WINDOW
+    ):
+        raise HTTPException(409, "Worker request does not match this operation")
+    if operation == "submit":
+        try:
+            spec = task_input.validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Invalid worker task input") from None
+        result = worker.submit(envelope.task_id, envelope.sender_id, spec)
+    elif operation == "cancel":
+        result = await worker.cancel(envelope.task_id, envelope.sender_id)
+    else:
+        result = worker.status(envelope.task_id, envelope.sender_id)
+    output = result.model_dump_json().encode()
+    return Response(
+        output, media_type="application/json",
+        headers={SIGNATURE: network.signature(b"worker:response:" + envelope.request_id.bytes, output)},
+        status_code=202 if operation == "submit" else 200,
+    )
+
+
+@router.post("", status_code=202)
+async def submit_task(request: Request) -> Response:
+    return await handle(request, "submit")
+
+
+@router.get("/{task_id}")
+async def task_status(task_id: UUID, request: Request) -> Response:
+    return await handle(request, "status", task_id)
+
+
+@router.post("/{task_id}/cancel")
+async def cancel_task(task_id: UUID, request: Request) -> Response:
+    return await handle(request, "cancel", task_id)
+
+
+class WorkerRejected(Exception):
+    pass
+
+
+async def call_worker(network: Network, peer: Peer, task_id: UUID, operation: Operation,
+                      spec: TaskSpec | None = None) -> WorkerResult:
+    client = network.client
+    if client is None:
+        raise WorkerRejected("peer_communication_disabled")
+    envelope = WorkerRequest(
+        request_id=uuid4(), task_id=task_id, sender_id=network.discovery.node.node_id,
+        receiver_id=peer.node_id, timestamp=datetime.now(UTC), operation=operation,
+    )
+    header = envelope.model_dump_json()
+    body = spec.model_dump_json().encode() if spec is not None else b""
+    headers = {
+        ENVELOPE_HEADER: header,
+        SIGNATURE: network.signature(b"worker:request:", signed_request(header, body)),
+        "Content-Type": "application/json",
+    }
+    path = "/api/v1/worker/tasks"
+    if operation != "submit":
+        path += f"/{task_id}"
+    if operation == "cancel":
+        path += "/cancel"
+    try:
+        async with asyncio.timeout(network.timeout):
+            async with client.stream(
+                "GET" if operation == "status" else "POST",
+                f"http://{peer.host}:{peer.port}{path}", headers=headers, content=body,
+            ) as response:
+                if response.status_code == 429:
+                    raise WorkerRejected("worker_busy")
+                response.raise_for_status()
+                data = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(data) + len(chunk) > 2 * MAX_REQUEST:
+                        raise WorkerRejected("invalid_worker_response")
+                    data.extend(chunk)
+                output = bytes(data)
+                if not network.authentic(
+                    b"worker:response:" + envelope.request_id.bytes,
+                    output, response.headers.get(SIGNATURE, ""),
+                ):
+                    raise WorkerRejected("invalid_worker_signature")
+                result = WorkerResult.model_validate_json(output)
+                if result.task_id != task_id:
+                    raise WorkerRejected("invalid_worker_response")
+                return result
+    except httpx.HTTPStatusError as error:
+        raise WorkerRejected(f"worker_rejected_{error.response.status_code}") from None
+    except (httpx.RequestError, TimeoutError):
+        raise WorkerRejected("worker_unreachable") from None
+    except ValidationError:
+        raise WorkerRejected("invalid_worker_response") from None

@@ -4,7 +4,7 @@ ComputeShare is a backend-first LAN computing project. The initial goal is to sp
 independent inference inputs across local workers using a temporary job coordinator.
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
-local task execution.
+local and distributed task execution.
 
 ## Run locally on Windows
 
@@ -150,6 +150,50 @@ shorter `timeout_seconds`. Execution time includes worker startup. The API
 returns HTTP 429 when the queue is full. Task records and results are held in
 memory for the backend process lifetime.
 
+## Run a distributed job
+
+Start the participating backends with the same peer secret and confirm the
+coordinator sees peers as `AVAILABLE` under `GET /api/v1/network/peers`.
+Submit the job to a coordinator's loopback interface. Each entry in `tasks` is
+an independent Phase 5 operation. The coordinator assigns the entries in input
+order, cycling through the local worker and available peers. Different workers
+execute their assigned tasks concurrently.
+
+```powershell
+$jobs = 'http://127.0.0.1:8000/api/v1/jobs'
+$body = @{ tasks = @(1..12 | ForEach-Object {
+    @{ kind = 'math'; operation = 'multiply'; left = $_; right = 2 }
+}) } | ConvertTo-Json -Depth 5
+$job = Invoke-RestMethod -Uri $jobs -Method Post -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Uri "$jobs/$($job.id)/progress"
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/v1/jobs` | Submit 1–256 tasks and return a job ID |
+| `GET /api/v1/jobs` | List persisted jobs |
+| `GET /api/v1/jobs/{job_id}` | Read ordered task assignments and statuses |
+| `GET /api/v1/jobs/{job_id}/progress` | Count queued, running, completed, failed, and cancelled tasks |
+| `GET /api/v1/jobs/{job_id}/tasks/{task_id}/result` | Fetch one worker result after schema validation |
+| `POST /api/v1/jobs/{job_id}/cancel` | Cancel a job and request cancellation of running assignments |
+
+Use `"mode": "local"` for a single-node job, or use `"include_local": false`
+to dispatch to peers only. The API returns HTTP 503 when no requested worker is
+available. Up to eight jobs may be active per coordinator. Each backend uses its
+own data directory and persists jobs, assignments, and worker task results in
+`jobs.sqlite3`.
+
+The coordinator sends signed requests to `POST /api/v1/worker/tasks`, polls
+`GET /api/v1/worker/tasks/{task_id}`, and uses
+`POST /api/v1/worker/tasks/{task_id}/cancel` to stop worker tasks. Polling replies
+carry the results. A rejected assignment is recorded as failed. On a coordinator
+restart, unfinished jobs fail explicitly and completed results remain readable.
+Automatic reassignment and restart recovery are planned for Phase 10.
+
+Set `COMPUTESHARE_TEST_100_TASKS=1` when running
+`python -m pytest tests/e2e/test_jobs.py -v` to exercise 100-task jobs in
+both single-node and three-node modes.
+
 ## Test the backend
 
 ```powershell
@@ -187,6 +231,13 @@ live GPU comparison enabled. The local task API tests verified all four
 workload results, overlapping worker execution, queue and input limits,
 worker failures, timeouts, cancellation, and retained-history limits.
 Three Compose checks were skipped.
+
+Phase 6 regression passed 22 tests on Windows with Wi-Fi multicast, the live
+GPU comparison, and 100-task jobs enabled. The single-node and three-node jobs
+returned all expected results. Additional checks covered simultaneous jobs,
+restart persistence, no available workers, worker rejection, and cancellation
+on both local and remote workers. Three Compose checks were skipped.
+Cross-device LAN validation remains deferred.
 
 ```powershell
 docker compose up --build --wait

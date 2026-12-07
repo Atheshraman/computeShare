@@ -20,6 +20,10 @@ from starlette.exceptions import HTTPException
 from app.discovery import (
     Discovery, IncompatiblePeer, NodeIdentity, Peer, PeerTarget, is_lan_address, read_node,
 )
+from app.distributed.api import router as jobs_router
+from app.distributed.coordinator import Coordinator
+from app.distributed.storage import JobStore
+from app.distributed.worker import Worker, router as worker_router
 from app.execution.api import router as tasks_router
 from app.execution.engine import TaskEngine
 from app.identity import load_node_id
@@ -100,7 +104,14 @@ def create_app(settings: Settings) -> FastAPI:
                 cleanup.push_async_callback(discovery.close)
                 cleanup.push_async_callback(resources.close)
                 cleanup.push_async_callback(network.close)
+                store = JobStore(settings.data_dir)
+                cleanup.callback(store.close)
                 cleanup.push_async_callback(tasks.close)
+                worker = Worker(tasks, store)
+                coordinator = Coordinator(store, worker, network)
+                app.state.job_worker = worker
+                app.state.coordinator = coordinator
+                cleanup.push_async_callback(coordinator.close)
                 if settings.advertise_ip is not None:
                     try:
                         await discovery.start(settings.advertise_ip)
@@ -116,6 +127,8 @@ def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
     app.include_router(network_router)
     app.include_router(tasks_router)
+    app.include_router(jobs_router)
+    app.include_router(worker_router)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request, error):

@@ -115,7 +115,8 @@ def test_restart_conflict_and_graceful_shutdown(tmp_path):
                         assert time.monotonic() < deadline
                         time.sleep(0.1)
                 if previous_id is None:
-                    conflict = subprocess.run(command, env=env, capture_output=True,
+                    conflict_env = env | {"COMPUTESHARE_DATA_DIR": str(tmp_path / "conflict")}
+                    conflict = subprocess.run(command, env=conflict_env, capture_output=True,
                                               text=True, timeout=15)
                     assert conflict.returncode != 0
                     assert str(port) in conflict.stderr
