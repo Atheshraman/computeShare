@@ -1,0 +1,155 @@
+import asyncio
+import logging
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ValidationError
+
+from app.execution.operations import TaskResult, TaskSpec, task_output
+from app.execution.worker import COMPUTATION_FAILED
+from app.resources import ResourceMonitor
+
+logger = logging.getLogger("uvicorn.error")
+WORKER_ROOT = Path(__file__).resolve().parents[2]
+ACTIVE_STATES = {"queued", "running"}
+
+
+class TaskState(BaseModel):
+    task_id: UUID
+    kind: str
+    status: Literal["queued", "running", "completed", "failed", "cancelled", "timed_out"]
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    error: str | None = None
+
+
+@dataclass
+class TaskRecord:
+    state: TaskState
+    result: TaskResult | None = None
+
+
+class TaskFailure(Exception):
+    pass
+
+
+async def execute_in_worker(task: TaskSpec, timeout: float) -> TaskResult:
+    # The fixed worker entry point receives validated JSON through stdin.
+    env = {key: value for key, value in os.environ.items() if key.upper() in ("SYSTEMROOT", "WINDIR")}
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        sys.executable, "-E", "-s", "-m", "app.execution.worker",
+        cwd=WORKER_ROOT, env=env, creationflags=flags,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    ))
+    process = None
+    exchange = None
+    try:
+        async with asyncio.timeout(timeout):
+            process = await asyncio.shield(spawn)
+            exchange = asyncio.create_task(process.communicate(task.model_dump_json().encode()))
+            output, _ = await asyncio.shield(exchange)
+    finally:
+        if process is None:
+            try:
+                process = await spawn
+            except OSError:
+                pass
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        if exchange is not None:
+            await asyncio.gather(exchange, return_exceptions=True)
+        if process is not None:
+            await process.wait()
+    if process.returncode == COMPUTATION_FAILED:
+        raise TaskFailure("computation_failed")
+    if process.returncode != 0:
+        raise TaskFailure("worker_failed")
+    try:
+        result = task_output.validate_json(output)
+    except ValidationError:
+        raise TaskFailure("invalid_worker_output") from None
+    if result.kind != task.kind:
+        raise TaskFailure("invalid_worker_output")
+    return result
+
+
+class TaskEngine:
+    def __init__(self, concurrency: int, capacity: int, timeout: float, history: int,
+                 resources: ResourceMonitor):
+        self.slots = asyncio.Semaphore(concurrency)
+        self.capacity = capacity
+        self.timeout = timeout
+        self.history = history
+        self.resources = resources
+        self.records: dict[UUID, TaskRecord] = {}
+        self.runners: dict[UUID, asyncio.Task] = {}
+        self.finished: dict[UUID, None] = {}
+
+    def submit(self, task: TaskSpec) -> TaskState:
+        state = TaskState(
+            task_id=uuid4(), kind=task.kind, status="queued", created_at=datetime.now(UTC),
+        )
+        record = TaskRecord(state)
+        self.records[state.task_id] = record
+        runner = asyncio.create_task(self.run(task, record))
+        self.runners[state.task_id] = runner
+        runner.add_done_callback(lambda _: self.runners.pop(state.task_id, None))
+        return state
+
+    def finish(self, record: TaskRecord, status: Literal[
+        "completed", "failed", "cancelled", "timed_out",
+    ], error: str | None = None) -> None:
+        record.state.status = status
+        record.state.error = error
+        record.state.finished_at = datetime.now(UTC)
+        self.finished[record.state.task_id] = None
+        if len(self.finished) > self.history:
+            oldest = next(iter(self.finished))
+            del self.finished[oldest]
+            del self.records[oldest]
+
+    async def run(self, task: TaskSpec, record: TaskRecord) -> None:
+        async with self.slots:
+            record.state.status = "running"
+            record.state.started_at = datetime.now(UTC)
+            self.resources.active_tasks += 1
+            try:
+                record.result = await execute_in_worker(task, task.timeout_seconds or self.timeout)
+            except TimeoutError:
+                self.finish(record, "timed_out", "execution_timeout")
+            except TaskFailure as error:
+                self.finish(record, "failed", str(error))
+            except Exception:
+                logger.exception("Local worker execution failed for task %s", record.state.task_id)
+                self.finish(record, "failed", "worker_failed")
+            else:
+                self.finish(record, "completed")
+            finally:
+                self.resources.active_tasks -= 1
+
+    def cancel(self, record: TaskRecord) -> asyncio.Task | None:
+        if record.state.status not in ACTIVE_STATES:
+            return None
+        self.finish(record, "cancelled")
+        runner = self.runners[record.state.task_id]
+        runner.cancel()
+        return runner
+
+    async def close(self) -> None:
+        runners = list(self.runners.items())
+        for task_id, _ in runners:
+            if record := self.records.get(task_id):
+                self.cancel(record)
+        await asyncio.gather(*(runner for _, runner in runners), return_exceptions=True)

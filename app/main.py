@@ -20,6 +20,8 @@ from starlette.exceptions import HTTPException
 from app.discovery import (
     Discovery, IncompatiblePeer, NodeIdentity, Peer, PeerTarget, is_lan_address, read_node,
 )
+from app.execution.api import router as tasks_router
+from app.execution.engine import TaskEngine
 from app.identity import load_node_id
 from app.network import Network, local_operator, router as network_router
 from app.resources import ResourceMonitor, router as resources_router
@@ -44,6 +46,10 @@ class Settings(BaseSettings):
     resource_interval: float = Field(default=1.0, ge=0.25, le=300)
     resource_max_age: float = Field(default=20.0, ge=0.25, le=3600)
     gpu_monitoring: bool = True
+    task_concurrency: int = Field(default=2, ge=1, le=16)
+    task_capacity: int = Field(default=16, ge=1, le=64)
+    task_timeout: float = Field(default=15, ge=0.05, le=120)
+    task_history: int = Field(default=32, ge=1, le=128)
 
     @field_validator("advertise_ip")
     @classmethod
@@ -84,11 +90,17 @@ def create_app(settings: Settings) -> FastAPI:
             settings.heartbeat_interval, settings.peer_timeout, resources,
         )
         app.state.network = network
+        tasks = TaskEngine(
+            settings.task_concurrency, settings.task_capacity, settings.task_timeout,
+            settings.task_history, resources,
+        )
+        app.state.tasks = tasks
         try:
             async with AsyncExitStack() as cleanup:
                 cleanup.push_async_callback(discovery.close)
                 cleanup.push_async_callback(resources.close)
                 cleanup.push_async_callback(network.close)
+                cleanup.push_async_callback(tasks.close)
                 if settings.advertise_ip is not None:
                     try:
                         await discovery.start(settings.advertise_ip)
@@ -103,6 +115,7 @@ def create_app(settings: Settings) -> FastAPI:
 
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
     app.include_router(network_router)
+    app.include_router(tasks_router)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request, error):

@@ -3,7 +3,8 @@
 ComputeShare is a backend-first LAN computing project. The initial goal is to split
 independent inference inputs across local workers using a temporary job coordinator.
 The backend includes the development environment, node lifecycle, IPv4 peer
-discovery, authenticated peer communication, and hardware resource monitoring.
+discovery, authenticated peer communication, hardware resource monitoring, and
+local task execution.
 
 ## Run locally on Windows
 
@@ -105,10 +106,49 @@ heartbeat communication fails or the reading exceeds `COMPUTESHARE_RESOURCE_MAX_
 (20 seconds by default). An entry with no received sample has `unavailable`
 freshness. GPU status reports `unavailable` when NVML or a usable NVIDIA device
 is unavailable, and `disabled` when `COMPUTESHARE_GPU_MONITORING=false`.
-The active task count is zero until the execution engine is introduced.
+The active task count shows how many local worker slots are running.
 
 On an NVIDIA host with `nvidia-smi` on PATH, set `COMPUTESHARE_TEST_REAL_GPU=1`
 to make the resource test compare the backend's GPU name and VRAM with the driver.
+
+## Run a local task
+
+The task API accepts requests from the backend's loopback interface. A
+submission returns HTTP 202 and a task UUID. Tasks execute in separate Python
+worker processes and move from `queued` to `running`, then to `completed`,
+`failed`, `timed_out`, or `cancelled`.
+
+```powershell
+$base = 'http://127.0.0.1:8000/api/v1/tasks'
+$body = @{ kind = 'math'; operation = 'multiply'; left = 6; right = 7 } | ConvertTo-Json
+$task = Invoke-RestMethod -Uri $base -Method Post -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Uri "$base/$($task.task_id)"
+# After the task is completed:
+Invoke-RestMethod -Uri "$base/$($task.task_id)/result"
+```
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/v1/tasks` | Submit a predefined task |
+| `GET /api/v1/tasks?limit=100&offset=0` | List tasks, newest submissions first |
+| `GET /api/v1/tasks/{task_id}` | Read task status and failure code |
+| `GET /api/v1/tasks/{task_id}/result` | Read the completed result |
+| `POST /api/v1/tasks/{task_id}/cancel` | Cancel queued or running work |
+
+| Task kind | Input |
+| --- | --- |
+| `math` | `operation` of `add`, `subtract`, `multiply`, or `divide`, and finite `left` and `right` operands |
+| `checksum` | `data_base64` containing up to 256 KiB of decoded file content |
+| `matrix_multiply` | Compatible rectangular `left` and `right` matrices with up to 192 rows and columns each |
+| `statistics` | `values` containing 1 to 8,192 finite numbers |
+
+The default limits are 2 concurrent workers, 16 total queued or running tasks,
+15 seconds per execution, and 32 retained terminal tasks. Configure these with
+`COMPUTESHARE_TASK_CONCURRENCY`, `COMPUTESHARE_TASK_CAPACITY`,
+`COMPUTESHARE_TASK_TIMEOUT`, and `COMPUTESHARE_TASK_HISTORY`. A request may set a
+shorter `timeout_seconds`. Execution time includes worker startup. The API
+returns HTTP 429 when the queue is full. Task records and results are held in
+memory for the backend process lifetime.
 
 ## Test the backend
 
@@ -141,6 +181,12 @@ enabled. The GPU test matched the RTX 3050 and its 6 GiB of VRAM against
 `nvidia-smi`. Resource tests also covered CPU load, unavailable NVML, zero
 available RAM, and stale peer readings followed by recovery. Three Compose checks
 were skipped. Cross-device LAN validation remains deferred.
+
+Phase 5 regression passed 19 tests on Windows with Wi-Fi multicast and the
+live GPU comparison enabled. The local task API tests verified all four
+workload results, overlapping worker execution, queue and input limits,
+worker failures, timeouts, cancellation, and retained-history limits.
+Three Compose checks were skipped.
 
 ```powershell
 docker compose up --build --wait
