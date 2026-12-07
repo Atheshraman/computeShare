@@ -13,7 +13,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.exceptions import HTTPException
 
@@ -21,19 +21,25 @@ from app.discovery import (
     Discovery, IncompatiblePeer, NodeIdentity, Peer, PeerTarget, is_lan_address, read_node,
 )
 from app.identity import load_node_id
+from app.network import Network, local_operator, router as network_router
 
 APP_VERSION = "0.1.0"
 PROTOCOL_VERSION = "1.0"
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="COMPUTESHARE_", env_file=".env")
+    model_config = SettingsConfigDict(
+        env_prefix="COMPUTESHARE_", env_file=".env", hide_input_in_errors=True,
+    )
 
     host: str = Field(default="127.0.0.1", min_length=1)
     port: int = Field(default=8000, ge=1, le=65535)
     node_name: str = Field(default="local", min_length=1, max_length=100)
     data_dir: Path = Path(".computeshare")
     advertise_ip: IPv4Address | None = None
+    peer_secret: SecretStr | None = Field(default=None, min_length=32)
+    heartbeat_interval: float = Field(default=5.0, ge=0.25, le=300)
+    peer_timeout: float = Field(default=2.0, ge=0.1, le=20)
 
     @field_validator("advertise_ip")
     @classmethod
@@ -64,21 +70,31 @@ def create_app(settings: Settings) -> FastAPI:
             PROTOCOL_VERSION, settings.port,
         )
         app.state.discovery = discovery
+        network = Network(
+            discovery, settings.peer_secret.get_secret_value() if settings.peer_secret else None,
+            settings.heartbeat_interval, settings.peer_timeout,
+        )
+        app.state.network = network
         try:
             if settings.advertise_ip is not None:
                 try:
                     await discovery.start(settings.advertise_ip)
                 except (OSError, ValueError):
                     logger.warning("mDNS unavailable. Manual peer connection remains available.")
+            await network.start()
             log_event("node_started")
             yield
         finally:
             try:
-                await discovery.close()
+                try:
+                    await network.close()
+                finally:
+                    await discovery.close()
             finally:
                 log_event("node_stopped")
 
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
+    app.include_router(network_router)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request, error):
@@ -122,7 +138,7 @@ def create_app(settings: Settings) -> FastAPI:
         return {"app_version": APP_VERSION, "protocol_version": PROTOCOL_VERSION}
 
     def require_local_operator(request: Request) -> None:
-        if request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+        if not local_operator(request):
             raise HTTPException(403, "Peer registry changes require a local request")
 
     @app.get("/api/v1/peers")
@@ -165,7 +181,10 @@ def create_app(settings: Settings) -> FastAPI:
 
 def main() -> None:
     settings = Settings()
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, proxy_headers=False)
+    uvicorn.run(
+        create_app(settings), host=settings.host, port=settings.port,
+        proxy_headers=False, ws="websockets-sansio", ws_max_size=4096,
+    )
 
 
 if __name__ == "__main__":

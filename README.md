@@ -2,8 +2,8 @@
 
 ComputeShare is a backend-first LAN computing project. The initial goal is to split
 independent inference inputs across local workers using a temporary job coordinator.
-The current implementation includes the development environment, node lifecycle,
-and IPv4 peer discovery.
+The backend includes the development environment, node lifecycle, IPv4 peer
+discovery, and authenticated peer communication.
 
 ## Run locally on Windows
 
@@ -58,6 +58,34 @@ on the other computer under `/api/v1/peers`. Stop one backend and wait for its
 peer entry to become `offline`. Restart it with the same data directory and
 verify that the original UUID returns to `discovered`.
 
+## Send authenticated peer messages
+
+Set the same randomly generated `COMPUTESHARE_PEER_SECRET` of at least 32
+characters in each participating node's local environment or `.env`. Keep that
+secret within the participating group. On startup, each configured node begins
+probing discovered or manually registered peers. The default heartbeat interval
+is 5 seconds and the default timeout is 2 seconds per attempt.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/v1/network/peers` | Read heartbeat states for known peers |
+| `POST /api/v1/network/peers/{node_id}/ping` | Send a ping and return the peer's acknowledgement |
+| `POST /api/v1/network/messages` | Receive a signed peer message and return a signed acknowledgement |
+| `WS /api/v1/network/events` | Stream incoming ping events and changes in heartbeat state |
+
+Open the ping endpoint and event stream from loopback on the node running the
+backend. The event stream emits `ready` on connection. Use the peer-state endpoint
+to fetch a snapshot before following live state changes.
+
+Messages and acknowledgements use HMAC-SHA256 authentication with the shared
+secret. Every message includes the sender, receiver, protocol version, UUID,
+timestamp, and payload. Retries reuse the same UUID and body. A receiving process
+deduplicates valid requests within its 60-second timestamp acceptance window.
+Two consecutive failed heartbeat cycles move a known peer through
+`UNREACHABLE` to `OFFLINE`. A successful heartbeat returns it to `AVAILABLE`.
+Use the current HTTP transport on a trusted LAN. TLS and individual device
+credentials are part of Phase 13.
+
 ## Test the backend
 
 ```powershell
@@ -77,6 +105,12 @@ across restart, port conflicts, invalid configuration, and graceful shutdown.
 
 Phase 2 regression with Wi-Fi multicast enabled passed nine tests on the same
 Windows host. Three Compose checks and the two-computer LAN check remain pending.
+
+Phase 3 regression with Wi-Fi multicast enabled passed 12 tests on Windows with
+Python 3.11.16. The process tests covered bidirectional messaging, WebSocket
+delivery, invalid signatures and payloads, duplicate delivery, response timeout
+and retry, and heartbeat recovery after a peer restart. Three Compose checks
+were skipped. The cross-device LAN check remains deferred.
 
 ```powershell
 docker compose up --build --wait

@@ -37,10 +37,11 @@ def wait_for(read, ready):
 
 
 @contextmanager
-def run_node(tmp_path, name, *, mdns=False, incompatible=False):
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, settings=None):
+    if port is None:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
     env = os.environ | {
         "COMPUTESHARE_HOST": "127.0.0.1",
         "COMPUTESHARE_PORT": str(port),
@@ -50,6 +51,8 @@ def run_node(tmp_path, name, *, mdns=False, incompatible=False):
     env.pop("COMPUTESHARE_ADVERTISE_IP", None)
     if mdns:
         env["COMPUTESHARE_ADVERTISE_IP"] = os.environ["COMPUTESHARE_TEST_MDNS_IP"]
+    if settings:
+        env.update(settings)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     command = ["-m", "app.main"]
     if incompatible:

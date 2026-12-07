@@ -3,3 +3,5 @@ pydantic==2.13.4
 pydantic-settings==2.16.1
 uvicorn==0.53.0
 zeroconf==0.154.0
+httpx==0.28.1
+websockets==15.0.1
