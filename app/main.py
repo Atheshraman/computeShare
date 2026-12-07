@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from http.client import HTTPException as PeerHTTPError
 from ipaddress import IPv4Address
@@ -10,7 +10,7 @@ from time import monotonic
 from uuid import UUID
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field, SecretStr, field_validator
@@ -22,6 +22,7 @@ from app.discovery import (
 )
 from app.identity import load_node_id
 from app.network import Network, local_operator, router as network_router
+from app.resources import ResourceMonitor, router as resources_router
 
 APP_VERSION = "0.1.0"
 PROTOCOL_VERSION = "1.0"
@@ -40,6 +41,9 @@ class Settings(BaseSettings):
     peer_secret: SecretStr | None = Field(default=None, min_length=32)
     heartbeat_interval: float = Field(default=5.0, ge=0.25, le=300)
     peer_timeout: float = Field(default=2.0, ge=0.1, le=20)
+    resource_interval: float = Field(default=1.0, ge=0.25, le=300)
+    resource_max_age: float = Field(default=20.0, ge=0.25, le=3600)
+    gpu_monitoring: bool = True
 
     @field_validator("advertise_ip")
     @classmethod
@@ -70,28 +74,32 @@ def create_app(settings: Settings) -> FastAPI:
             PROTOCOL_VERSION, settings.port,
         )
         app.state.discovery = discovery
+        resources = ResourceMonitor(
+            discovery.node.node_id, settings.resource_interval, settings.gpu_monitoring,
+        )
+        app.state.resources = resources
+        app.state.resource_max_age = settings.resource_max_age
         network = Network(
             discovery, settings.peer_secret.get_secret_value() if settings.peer_secret else None,
-            settings.heartbeat_interval, settings.peer_timeout,
+            settings.heartbeat_interval, settings.peer_timeout, resources,
         )
         app.state.network = network
         try:
-            if settings.advertise_ip is not None:
-                try:
-                    await discovery.start(settings.advertise_ip)
-                except (OSError, ValueError):
-                    logger.warning("mDNS unavailable. Manual peer connection remains available.")
-            await network.start()
-            log_event("node_started")
-            yield
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(discovery.close)
+                cleanup.push_async_callback(resources.close)
+                cleanup.push_async_callback(network.close)
+                if settings.advertise_ip is not None:
+                    try:
+                        await discovery.start(settings.advertise_ip)
+                    except (OSError, ValueError):
+                        logger.warning("mDNS unavailable. Manual peer connection remains available.")
+                await resources.start()
+                await network.start()
+                log_event("node_started")
+                yield
         finally:
-            try:
-                try:
-                    await network.close()
-                finally:
-                    await discovery.close()
-            finally:
-                log_event("node_stopped")
+            log_event("node_stopped")
 
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
     app.include_router(network_router)
@@ -140,6 +148,12 @@ def create_app(settings: Settings) -> FastAPI:
     def require_local_operator(request: Request) -> None:
         if not local_operator(request):
             raise HTTPException(403, "Peer registry changes require a local request")
+
+    def require_local_resources(request: Request) -> None:
+        if not local_operator(request):
+            raise HTTPException(403, "Resource views require a local request")
+
+    app.include_router(resources_router, dependencies=[Depends(require_local_resources)])
 
     @app.get("/api/v1/peers")
     async def peers() -> list[Peer]:

@@ -3,7 +3,7 @@
 ComputeShare is a backend-first LAN computing project. The initial goal is to split
 independent inference inputs across local workers using a temporary job coordinator.
 The backend includes the development environment, node lifecycle, IPv4 peer
-discovery, and authenticated peer communication.
+discovery, authenticated peer communication, and hardware resource monitoring.
 
 ## Run locally on Windows
 
@@ -86,6 +86,30 @@ Two consecutive failed heartbeat cycles move a known peer through
 Use the current HTTP transport on a trusted LAN. TLS and individual device
 credentials are part of Phase 13.
 
+## Inspect hardware resources
+
+Run these endpoints from the node's loopback interface. Nodes with a shared peer
+secret exchange resource readings in signed heartbeat acknowledgements.
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /api/v1/resources` | CPU, RAM, GPU inventory, sample time, and active task count |
+| `GET /api/v1/resources/cpu` | CPU model, logical and physical core counts, and utilization |
+| `GET /api/v1/resources/memory` | Total and available RAM in bytes, plus utilization |
+| `GET /api/v1/resources/gpu` | NVIDIA GPU names, VRAM in bytes, and utilization when supported |
+| `GET /api/v1/cluster/resources` | Local and peer readings, freshness, and peer heartbeat round-trip time |
+
+The backend samples resources every second by default. Change the interval with
+`COMPUTESHARE_RESOURCE_INTERVAL`. The cluster view marks readings stale when
+heartbeat communication fails or the reading exceeds `COMPUTESHARE_RESOURCE_MAX_AGE`
+(20 seconds by default). An entry with no received sample has `unavailable`
+freshness. GPU status reports `unavailable` when NVML or a usable NVIDIA device
+is unavailable, and `disabled` when `COMPUTESHARE_GPU_MONITORING=false`.
+The active task count is zero until the execution engine is introduced.
+
+On an NVIDIA host with `nvidia-smi` on PATH, set `COMPUTESHARE_TEST_REAL_GPU=1`
+to make the resource test compare the backend's GPU name and VRAM with the driver.
+
 ## Test the backend
 
 ```powershell
@@ -111,6 +135,12 @@ Python 3.11.16. The process tests covered bidirectional messaging, WebSocket
 delivery, invalid signatures and payloads, duplicate delivery, response timeout
 and retry, and heartbeat recovery after a peer restart. Three Compose checks
 were skipped. The cross-device LAN check remains deferred.
+
+Phase 4 regression passed 15 tests on the same Windows host with Wi-Fi multicast
+enabled. The GPU test matched the RTX 3050 and its 6 GiB of VRAM against
+`nvidia-smi`. Resource tests also covered CPU load, unavailable NVML, zero
+available RAM, and stale peer readings followed by recovery. Three Compose checks
+were skipped. Cross-device LAN validation remains deferred.
 
 ```powershell
 docker compose up --build --wait
