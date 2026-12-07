@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -38,6 +39,7 @@ class TaskRecord:
     state: TaskState
     result: TaskResult | None = None
     on_finish: Callable[["TaskRecord"], None] | None = None
+    execution_seconds: float | None = None
 
 
 class TaskFailure(Exception):
@@ -144,10 +146,12 @@ class TaskEngine:
                     record.state.status = "running"
                     record.state.started_at = datetime.now(UTC)
                     self.resources.active_tasks += 1
+                    started_at = monotonic()
                     try:
                         record.result = await execute_in_worker(
                             task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
                         )
+                        record.execution_seconds = monotonic() - started_at
                     finally:
                         self.resources.active_tasks -= 1
         except TimeoutError:

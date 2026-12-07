@@ -43,6 +43,8 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -
         progress = response.json()
         if progress["status"] == "completed":
             elapsed = monotonic() - started
+            detail = client.get(f"/jobs/{job_id}")
+            detail.raise_for_status()
             response = client.get(f"/jobs/{job_id}/result")
             response.raise_for_status()
             aggregate = response.json()
@@ -51,6 +53,9 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -
             return {
                 "job_id": job_id, "seconds": elapsed,
                 "assignments": dict(Counter(row["worker_id"] for row in aggregate["results"])),
+                "estimate_sources": dict(Counter(
+                    task.get("estimate_source") or "none" for task in detail.json()["tasks"]
+                )),
             }, [row["result"] for row in aggregate["results"]]
         if progress["status"] not in ("queued", "running"):
             raise RuntimeError(f"{policy} job {job_id} finished as {progress['status']}")
@@ -62,13 +67,19 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -
     raise TimeoutError(f"{policy} job {job_id} exceeded the benchmark timeout")
 
 
-def benchmark(port: int, payload: dict, rounds: int, timeout: float) -> dict:
-    report = {name: [] for name in POLICIES}
+def benchmark(port: int, payload: dict, rounds: int, timeout: float,
+              policies: tuple[str, ...] = POLICIES) -> dict:
+    report = {name: [] for name in policies}
     reference = None
     with httpx.Client(base_url=f"http://127.0.0.1:{port}/api/v1", trust_env=False, timeout=15) as client:
+        if "predictive" in policies:
+            status = client.get("/scheduler/model")
+            status.raise_for_status()
+            if status.json()["status"] != "ready":
+                raise RuntimeError("Train the predictor before benchmarking predictive scheduling")
         for index in range(rounds):
-            start = index % len(POLICIES)
-            for policy in POLICIES[start:] + POLICIES[:start]:
+            start = index % len(policies)
+            for policy in policies[start:] + policies[:start]:
                 sample, outputs = time_job(client, payload, policy, timeout)
                 if reference is None:
                     reference = outputs
@@ -87,11 +98,14 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 11))
     parser.add_argument("--timeout", type=float, default=240)
+    parser.add_argument("--policies", nargs="+", choices=(*POLICIES, "predictive"), default=POLICIES)
     options = parser.parse_args()
     if not 1 <= options.port <= 65535 or not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error("port must be valid and timeout must be positive")
+    if len(set(options.policies)) != len(options.policies):
+        parser.error("select each policy at most once")
     job = JobInput.model_validate_json(options.job.read_bytes()).model_dump(mode="json")
-    print(json.dumps(benchmark(options.port, job, options.rounds, options.timeout), indent=2))
+    print(json.dumps(benchmark(options.port, job, options.rounds, options.timeout, tuple(options.policies)), indent=2))
 
 
 if __name__ == "__main__":

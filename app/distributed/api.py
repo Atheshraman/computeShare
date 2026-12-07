@@ -9,12 +9,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.distributed.coordinator import Coordinator
 from app.distributed.integrity import IntegrityError, sha256
+from app.distributed.predictive import InsufficientTrainingData
 from app.distributed.scheduler import SchedulerName
 from app.execution.api import MAX_REQUEST
 from app.execution.operations import TaskResult, TaskSpec, task_output
 from app.network import local_operator
 
 router = APIRouter(prefix="/api/v1/jobs")
+scheduler_router = APIRouter(prefix="/api/v1/scheduler")
 MAX_JOB_BYTES = 4 * MAX_REQUEST
 
 
@@ -38,6 +40,21 @@ def require_job(current: Coordinator, job_id: UUID) -> dict:
     if job is None:
         raise HTTPException(404, "Job not found")
     return job
+
+
+@scheduler_router.get("/model")
+async def scheduler_model(current: Coordinator = Depends(coordinator)) -> dict:
+    if current.predictor is None:
+        return {"status": "untrained", "fallback": "hardware_aware"}
+    return current.predictor.report
+
+
+@scheduler_router.post("/train")
+async def train_scheduler(current: Coordinator = Depends(coordinator)) -> dict:
+    try:
+        return await current.train_predictor()
+    except InsufficientTrainingData as error:
+        raise HTTPException(409, str(error)) from None
 
 
 @router.post("", status_code=202)

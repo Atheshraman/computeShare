@@ -5,7 +5,7 @@ from app.execution.operations import ClassificationTask, ChecksumTask, MatrixTas
 from app.inference.registry import MODELS
 from app.resources import ClusterResources
 
-SchedulerName = Literal["round_robin", "equal", "hardware_aware"]
+SchedulerName = Literal["round_robin", "equal", "hardware_aware", "predictive"]
 MIB = 1024 * 1024
 
 

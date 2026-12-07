@@ -10,12 +10,14 @@ from fastapi import HTTPException
 
 from app.discovery import Peer
 from app.distributed.integrity import IntegrityError, TaskAttempt, sha256
+from app.distributed.predictive import BYTES_PER_SECOND, TrainedPredictor, features, train
 from app.distributed.scheduler import SchedulerName, Workload, describe, estimate
-from app.distributed.storage import JobStore
+from app.distributed.storage import JobStore, timestamp
 from app.distributed.worker import Worker, WorkerRejected, call_worker
 from app.execution.engine import ACTIVE_STATES
 from app.execution.operations import TaskSpec, task_input
 from app.network import Network
+from app.resources import ClusterResources
 
 logger = logging.getLogger("uvicorn.error")
 MAX_ACTIVE_JOBS = 8
@@ -35,6 +37,7 @@ class Assignment:
     spec: TaskSpec
     workload: Workload
     estimated_seconds: float | None
+    estimate_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,17 @@ class Coordinator:
         self.worker_wait_seconds = worker_wait_seconds
         self.jobs: dict[UUID, asyncio.Task] = {}
         self.worker_locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+        self.predictor: TrainedPredictor | None = None
+        self.training_lock = asyncio.Lock()
+
+    async def train_predictor(self) -> dict:
+        if self.training_lock.locked():
+            raise HTTPException(409, "Predictor training is already running")
+        async with self.training_lock:
+            samples = self.store.training_samples()
+            predictor = await asyncio.to_thread(train, samples)
+            self.predictor = predictor
+            return predictor.report
 
     def targets(self, policy: JobPolicy) -> list[tuple[UUID, Peer | None]]:
         targets = [(self.node_id, None)] if policy.include_local else []
@@ -87,13 +101,13 @@ class Coordinator:
                     job_id=job_id, task_id=uuid4(), attempt_id=uuid4(),
                     input_sha256=sha256(spec.model_dump_json()),
                 ),
-                *target, spec, workload, seconds,
+                *target, spec, workload, seconds, source,
             )
-            for spec, workload, (target, seconds) in zip(specs, workloads, plan, strict=True)
+            for spec, workload, (target, seconds, source) in zip(specs, workloads, plan, strict=True)
         ]
         self.store.create_job(
             job_id, [(item.attempt, item.worker_id, item.spec) for item in assignments],
-            scheduler, [(item.workload.key, item.estimated_seconds) for item in assignments],
+            scheduler, [(item.workload.key, item.estimated_seconds, item.estimate_source) for item in assignments],
             include_local=include_local, use_peers=use_peers,
             peers=[(worker_id, peer.model_dump_json()) for worker_id, peer in targets if peer is not None],
         )
@@ -125,42 +139,60 @@ class Coordinator:
                         input_sha256=row["input_sha256"],
                     ),
                     worker_id, self.network.discovery.peers.get(worker_id), spec, describe(spec),
-                    row["estimated_seconds"],
+                    row["estimated_seconds"], row["estimate_source"],
                 ))
             self.start_job(job_id, assignments, policy)
 
     def plan(self, specs: list[TaskSpec], workloads: list[Workload],
              targets: list[tuple[UUID, Peer | None]], scheduler: SchedulerName):
         if scheduler == "round_robin":
-            return [(targets[index % len(targets)], None) for index in range(len(specs))]
+            return [(targets[index % len(targets)], None, None) for index in range(len(specs))]
         if scheduler == "equal":
             base, extra = divmod(len(specs), len(targets))
             return [
-                (target, None) for index, target in enumerate(targets)
+                (target, None, None) for index, target in enumerate(targets)
                 for _ in range(base + (index < extra))
             ]
 
         readings = {item.node_id: item for item in self.network.cluster_resources(self.max_resource_age)}
         pending = self.store.pending_seconds()
-        history = {}
+        cutoff = timestamp()
+        costs = {}
         assignments = []
         for position, (spec, workload) in enumerate(zip(specs, workloads, strict=True)):
+            input_bytes = len(spec.model_dump_json().encode())
             candidates = []
             for index, target in enumerate(targets):
                 worker_id, _ = target
-                key = (worker_id, workload.key)
-                if key not in history:
-                    history[key] = self.store.measured_seconds(*key)
-                seconds = estimate(spec, workload, readings[worker_id], history[key])
+                key = (worker_id, workload.key, input_bytes)
+                if key not in costs:
+                    costs[key] = self.estimate_cost(spec, workload, readings[worker_id], scheduler, input_bytes, cutoff)
+                seconds, source = costs[key]
                 if seconds is not None:
-                    candidates.append((pending.get(worker_id, 0.0) + seconds, index, seconds))
+                    candidates.append((pending.get(worker_id, 0.0) + seconds, index, seconds, source))
             if not candidates:
                 raise HTTPException(503, f"No compatible worker with current resources for task {position}")
-            finish, index, seconds = min(candidates)
+            finish, index, seconds, source = min(candidates)
             target = targets[index]
             pending[target[0]] = finish
-            assignments.append((target, seconds))
+            assignments.append((target, seconds, source))
         return assignments
+
+    def estimate_cost(self, spec: TaskSpec, workload: Workload, entry: ClusterResources,
+                      scheduler: SchedulerName, input_bytes: int, cutoff: str) -> tuple[float | None, str | None]:
+        fallback = estimate(spec, workload, entry, self.store.measured_seconds(entry.node_id, workload.key))
+        if fallback is None:
+            return None, None
+        if scheduler == "predictive" and self.predictor is not None:
+            history = self.store.prior_execution_seconds(entry.node_id, workload.key, cutoff)
+            row = features(spec, workload, entry, input_bytes, history)
+            predicted = self.predictor.predict(row) if row is not None else None
+            if predicted is not None:
+                transport = 0.0
+                if entry.node_id != self.node_id:
+                    transport = 2 * (entry.round_trip_ms or 0) / 1000 + input_bytes / BYTES_PER_SECOND
+                return predicted + transport + 0.075, "predictive"
+        return fallback, "hardware_aware"
 
     async def run(self, job_id: UUID, assignments: list[Assignment], policy: JobPolicy) -> None:
         try:
@@ -182,27 +214,33 @@ class Coordinator:
             await self.run_task(assignment, policy, wait=not no_workers)
             no_workers = not self.targets(policy)
 
-    def select(self, item: Assignment, policy: JobPolicy, previous: UUID, count: int) -> Assignment | None:
+    def select(self, item: Assignment, policy: JobPolicy, previous: UUID, count: int,
+               cutoff: str) -> Assignment | None:
         targets = self.targets(policy)
         if not targets:
             return None
         readings = {item.node_id: item for item in self.network.cluster_resources(self.max_resource_age)}
         pending = self.store.pending_seconds() if count else {}
         candidates = []
+        input_bytes = len(item.spec.model_dump_json().encode())
         for index, (worker_id, peer) in enumerate(targets):
             seconds = None
-            if policy.scheduler == "hardware_aware":
-                seconds = estimate(item.spec, item.workload, readings[worker_id],
-                                   self.store.measured_seconds(worker_id, item.workload.key))
+            source = None
+            if policy.scheduler in ("hardware_aware", "predictive"):
+                seconds, source = self.estimate_cost(
+                    item.spec, item.workload, readings[worker_id], policy.scheduler, input_bytes, cutoff,
+                )
                 if seconds is None:
                     continue
             priority = (worker_id == previous) if count else (worker_id != previous)
-            candidate = replace(item, worker_id=worker_id, peer=peer, estimated_seconds=seconds)
+            candidate = replace(item, worker_id=worker_id, peer=peer,
+                                estimated_seconds=seconds, estimate_source=source)
             candidates.append((priority, pending.get(worker_id, 0.0) + (seconds or 0.0), index, candidate))
         return min(candidates)[3] if candidates else None
 
     async def run_task(self, item: Assignment, policy: JobPolicy, *, wait: bool) -> None:
         row = self.store.task(item.attempt.job_id, item.attempt.task_id)
+        cutoff = self.store.get_job(item.attempt.job_id)["created_at"]
         count = row["attempt_count"]
         previous = UUID(row["worker_id"])
         while count <= self.retries:
@@ -210,7 +248,7 @@ class Coordinator:
                 await asyncio.sleep(min(5, self.backoff_seconds * 2 ** (count - 1)))
             deadline = monotonic() + (self.worker_wait_seconds if wait else 0)
             while True:
-                selected = self.select(item, policy, previous, count)
+                selected = self.select(item, policy, previous, count, cutoff)
                 if selected is not None or monotonic() >= deadline:
                     break
                 await asyncio.sleep(min(0.15, max(0, deadline - monotonic())))
@@ -223,11 +261,11 @@ class Coordinator:
             else:
                 item = selected
             if item.estimated_seconds is None:
-                error = await self.dispatch(item)
+                error = await self.dispatch(item, cutoff)
             else:
                 lock = self.worker_locks.setdefault(item.worker_id, asyncio.Lock())
                 async with lock:
-                    error = await self.dispatch(item)
+                    error = await self.dispatch(item, cutoff)
             if error is None:
                 return
             count += 1
@@ -238,18 +276,24 @@ class Coordinator:
                 return
         self.store.set_task(item.attempt, "failed", "retry_limit_exhausted")
 
-    async def dispatch(self, item: Assignment) -> str | None:
+    async def dispatch(self, item: Assignment, cutoff: str) -> str | None:
         lease_until = time() + self.lease_seconds
         if not self.store.begin_attempt(
             item.attempt, item.worker_id, lease_until, item.estimated_seconds,
             item.peer.model_dump_json() if item.peer else None,
+            item.estimate_source,
         ):
             return None
-        if item.estimated_seconds is not None:
-            readings = self.network.cluster_resources(self.max_resource_age)
-            entry = next((reading for reading in readings if reading.node_id == item.worker_id), None)
-            if entry is None or estimate(item.spec, item.workload, entry, None) is None:
-                return "worker_resources_changed"
+        readings = self.network.cluster_resources(self.max_resource_age)
+        entry = next((reading for reading in readings if reading.node_id == item.worker_id), None)
+        if item.estimated_seconds is not None and (
+            entry is None or estimate(item.spec, item.workload, entry, None) is None
+        ):
+            return "worker_resources_changed"
+        row = None
+        if entry is not None:
+            history = self.store.prior_execution_seconds(item.worker_id, item.workload.key, cutoff)
+            row = features(item.spec, item.workload, entry, len(item.spec.model_dump_json().encode()), history)
         started_at = monotonic()
         try:
             async with asyncio.timeout(max(0, lease_until - time())):
@@ -271,6 +315,7 @@ class Coordinator:
             ):
                 self.store.accept_result(
                     result.attempt, item.worker_id, result.result, result.result_sha256, monotonic() - started_at,
+                    sample=(row, result.execution_seconds) if row is not None and result.execution_seconds else None,
                 )
                 return None
             else:

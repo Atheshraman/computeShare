@@ -22,6 +22,7 @@ from app.discovery import (
     Discovery, IncompatiblePeer, NodeIdentity, Peer, PeerTarget, is_lan_address, read_node,
 )
 from app.distributed.api import router as jobs_router
+from app.distributed.api import scheduler_router
 from app.distributed.coordinator import Coordinator
 from app.distributed.storage import JobStore
 from app.distributed.worker import Worker, router as worker_router
@@ -144,6 +145,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(network_router)
     app.include_router(tasks_router)
     app.include_router(jobs_router)
+    app.include_router(scheduler_router)
     app.include_router(worker_router)
 
     @app.exception_handler(HTTPException)

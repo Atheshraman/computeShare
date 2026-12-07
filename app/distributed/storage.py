@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import UTC, datetime
 from collections.abc import Sequence
@@ -61,6 +62,11 @@ class JobStore:
                 status TEXT NOT NULL, error TEXT, finished_at TEXT
             );
             CREATE INDEX IF NOT EXISTS attempts_by_task ON task_attempts (task_id, started_at);
+            CREATE TABLE IF NOT EXISTS execution_samples (
+                task_id TEXT PRIMARY KEY REFERENCES job_tasks(id), worker_id TEXT NOT NULL,
+                workload_key TEXT NOT NULL, features TEXT NOT NULL, execution_seconds REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS execution_sample_history ON execution_samples (worker_id, workload_key);
         """)
         with self.db:
             self.add_columns("jobs", {
@@ -71,6 +77,7 @@ class JobStore:
                 "attempt_id": "TEXT", "input_sha256": "TEXT", "result_sha256": "TEXT", "accepted_at": "TEXT",
                 "workload_key": "TEXT", "estimated_seconds": "REAL", "elapsed_seconds": "REAL",
                 "attempt_count": "INTEGER NOT NULL DEFAULT 0", "lease_expires_at": "REAL",
+                "estimate_source": "TEXT",
             })
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS task_timings ON job_tasks (worker_id, workload_key, accepted_at DESC)"
@@ -78,6 +85,7 @@ class JobStore:
             self.add_columns("worker_tasks", {
                 "job_id": "TEXT", "attempt_id": "TEXT", "input_sha256": "TEXT",
                 "result_sha256": "TEXT", "task_id": "TEXT", "lease_expires_at": "REAL",
+                "execution_seconds": "REAL",
             })
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS worker_attempt_id ON worker_tasks (attempt_id)")
             self.db.execute(
@@ -111,10 +119,10 @@ class JobStore:
 
     def create_job(self, job_id: UUID, assignments: list[tuple[TaskAttempt, UUID, TaskSpec]],
                    scheduler: str = "round_robin",
-                   estimates: list[tuple[str, float | None]] | None = None, *,
+                   estimates: list[tuple[str, float | None, str | None]] | None = None, *,
                    include_local: bool | None = None, use_peers: bool | None = None,
                    peers: Sequence[tuple[UUID, str]] = ()) -> None:
-        measurements = estimates if estimates is not None else [(None, None)] * len(assignments)
+        measurements = estimates if estimates is not None else [(None, None, None)] * len(assignments)
         with self.db:
             self.db.execute(
                 "INSERT INTO jobs (id, status, created_at, expected_tasks, scheduler, include_local, use_peers) "
@@ -123,11 +131,11 @@ class JobStore:
             )
             self.db.executemany(
                 "INSERT INTO job_tasks "
-                "(id, job_id, position, worker_id, input, status, attempt_id, input_sha256, workload_key, estimated_seconds) "
-                "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+                "(id, job_id, position, worker_id, input, status, attempt_id, input_sha256, workload_key, "
+                "estimated_seconds, estimate_source) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
                 ((str(attempt.task_id), str(job_id), position, str(worker_id), spec.model_dump_json(),
-                  str(attempt.attempt_id), attempt.input_sha256, key, seconds)
-                 for position, ((attempt, worker_id, spec), (key, seconds))
+                  str(attempt.attempt_id), attempt.input_sha256, key, seconds, source)
+                 for position, ((attempt, worker_id, spec), (key, seconds, source))
                  in enumerate(zip(assignments, measurements, strict=True))),
             )
             self.db.executemany(
@@ -165,9 +173,11 @@ class JobStore:
 
     def tasks(self, job_id: UUID) -> list[dict]:
         return [dict(row) for row in self.db.execute(
-            "SELECT id, position, worker_id, status, error, attempt_id, input_sha256, result_sha256, accepted_at, "
-            "estimated_seconds, elapsed_seconds, attempt_count, lease_expires_at FROM job_tasks "
-            "WHERE job_id=? ORDER BY position", (str(job_id),),
+            "SELECT t.id, t.position, t.worker_id, t.status, t.error, t.attempt_id, t.input_sha256, "
+            "t.result_sha256, t.accepted_at, t.estimated_seconds, t.elapsed_seconds, t.attempt_count, "
+            "t.lease_expires_at, t.estimate_source, s.execution_seconds "
+            "FROM job_tasks t LEFT JOIN execution_samples s ON s.task_id=t.id "
+            "WHERE t.job_id=? ORDER BY t.position", (str(job_id),),
         )]
 
     def task(self, job_id: UUID, task_id: UUID) -> sqlite3.Row | None:
@@ -193,14 +203,14 @@ class JobStore:
             )
 
     def begin_attempt(self, attempt: TaskAttempt, worker_id: UUID, lease_until: float,
-                      estimated_seconds: float | None, peer: str | None) -> bool:
+                      estimated_seconds: float | None, peer: str | None, estimate_source: str | None = None) -> bool:
         with self.db:
             changed = self.db.execute(
                 "UPDATE job_tasks SET status='running', error=NULL, attempt_id=?, worker_id=?, "
-                "attempt_count=attempt_count+1, lease_expires_at=?, estimated_seconds=? "
+                "attempt_count=attempt_count+1, lease_expires_at=?, estimated_seconds=?, estimate_source=? "
                 "WHERE id=? AND job_id=? AND status='queued' "
                 "AND EXISTS (SELECT 1 FROM jobs WHERE id=job_tasks.job_id AND status='running')",
-                (str(attempt.attempt_id), str(worker_id), lease_until, estimated_seconds,
+                (str(attempt.attempt_id), str(worker_id), lease_until, estimated_seconds, estimate_source,
                  str(attempt.task_id), str(attempt.job_id)),
             ).rowcount
             if changed:
@@ -237,7 +247,8 @@ class JobStore:
             )
 
     def accept_result(self, attempt: TaskAttempt, worker_id: UUID,
-                      result: TaskResult, result_sha256: str, elapsed_seconds: float | None = None) -> bool:
+                      result: TaskResult, result_sha256: str, elapsed_seconds: float | None = None,
+                      *, sample: tuple[dict[str, str | float], float] | None = None) -> bool:
         encoded = result.model_dump_json()
         if sha256(encoded) != result_sha256:
             raise IntegrityError("result_checksum_mismatch")
@@ -271,7 +282,31 @@ class JobStore:
                 "UPDATE task_attempts SET status='completed', finished_at=? WHERE id=? AND status='running'",
                 (timestamp(), str(attempt.attempt_id)),
             )
+            if sample is not None and row["workload_key"]:
+                features, duration = sample
+                self.db.execute(
+                    "INSERT INTO execution_samples (task_id, worker_id, workload_key, features, execution_seconds) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (str(attempt.task_id), str(worker_id), row["workload_key"], json.dumps(features), duration),
+                )
             return True
+
+    def prior_execution_seconds(self, worker_id: UUID, workload_key: str, cutoff: str) -> float | None:
+        return self.db.execute(
+            "SELECT avg(execution_seconds) FROM ("
+            "SELECT s.execution_seconds FROM execution_samples s "
+            "JOIN job_tasks t ON t.id=s.task_id JOIN jobs j ON j.id=t.job_id "
+            "WHERE s.worker_id=? AND s.workload_key=? AND j.status='completed' AND j.finished_at < ? "
+            "ORDER BY t.accepted_at DESC LIMIT 8)",
+            (str(worker_id), workload_key, cutoff),
+        ).fetchone()[0]
+
+    def training_samples(self) -> list[sqlite3.Row]:
+        return list(reversed(self.db.execute(
+            "SELECT s.worker_id, s.features, s.execution_seconds, j.id AS job_id "
+            "FROM execution_samples s JOIN job_tasks t ON t.id=s.task_id JOIN jobs j ON j.id=t.job_id "
+            "WHERE j.status='completed' ORDER BY j.created_at DESC, j.id DESC, t.position DESC LIMIT 4096"
+        ).fetchall()))
 
     def measured_seconds(self, worker_id: UUID, workload_key: str) -> float | None:
         return self.db.execute(
@@ -376,9 +411,9 @@ class JobStore:
         output = record.result.model_dump_json() if record.result else None
         with self.db:
             self.db.execute(
-                "UPDATE worker_tasks SET status=?, result=?, error=?, result_sha256=? WHERE id=?",
+                "UPDATE worker_tasks SET status=?, result=?, error=?, result_sha256=?, execution_seconds=? WHERE id=?",
                 (record.state.status, output, record.state.error, sha256(output) if output else None,
-                 str(record.state.task_id)),
+                 record.execution_seconds, str(record.state.task_id)),
             )
 
     def close(self) -> None:

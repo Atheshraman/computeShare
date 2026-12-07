@@ -5,7 +5,8 @@ independent inference inputs across local workers using a temporary job coordina
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
 local and distributed task execution, verified result aggregation, offline
-image classification, hardware-aware scheduling, and job failure recovery.
+image classification, hardware-aware scheduling, job failure recovery, and
+predictive scheduling.
 
 ## Run locally on Windows
 
@@ -283,6 +284,7 @@ in the aggregate output.
 | `round_robin` | Cycle through eligible targets in a fixed order. This remains the default. |
 | `equal` | Give each target an equal-sized contiguous block, with at most one extra task per target. |
 | `hardware_aware` | Choose the compatible worker with the earliest estimated finish after accounting for queued work. |
+| `predictive` | Use a trained estimate of worker execution time for compatible candidates, then account for transfer and queued work. |
 
 The hardware-aware policy uses current signed telemetry. It filters out stale
 readings, workers below the task's estimated RAM requirement, and image workers
@@ -322,6 +324,60 @@ DirectML worker in each run.
 | `hardware_aware` | 9.57 s |
 
 The physical multi-computer LAN benchmark remains open.
+
+### Train and compare the predictive scheduler
+
+Run calibration jobs on the workers and workloads you intend to schedule. The
+coordinator stores each accepted task's actual worker execution time, including
+worker startup and computation. End-to-end task time also includes queue wait,
+transfer, and coordinator polling.
+
+Training needs at least 20 samples from at least five completed jobs. On the
+coordinator, post to `/api/v1/scheduler/train` to train linear regression and
+random forest models with [scikit-learn](https://pypi.org/project/scikit-learn/1.8.0/).
+Training reserves the newest complete job groups for
+validation and selects the model with the lowest held-out mean absolute error.
+The split needs at least eight training samples and two validation samples.
+The selected model is then refitted on all available samples for scheduling.
+Both MAE and RMSE are reported in seconds. Read the report at
+`GET /api/v1/scheduler/model`.
+
+```powershell
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/scheduler/train' -Method Post
+.\.venv\Scripts\python.exe -m app.distributed.benchmark job.json --port 8000 --policies hardware_aware predictive
+```
+
+Predictive scheduling uses CPU and GPU type and utilization, CPU cores,
+available RAM and VRAM, heartbeat latency, input size, batch size, workload
+type, active tasks, and historical execution time. Historical values come from
+jobs completed before the task's job was submitted. The scheduler keeps the
+hardware compatibility checks, adds transfer cost and pending work to its
+prediction, and records each task's `estimate_source`, `execution_seconds`, and
+`elapsed_seconds`. Transfer estimates use
+the payload size, peer round-trip time, and a 10 MiB/s throughput assumption.
+
+An untrained coordinator, unknown worker/workload combination, or invalid
+prediction uses the hardware-aware estimate. The training samples survive a
+restart in SQLite. Train again to rebuild the in-memory predictor. The
+benchmark checks output agreement and reports how many tasks used the model
+or fell back to hardware-aware estimates.
+
+In a Windows experiment with two worker processes on one computer, CPU and
+DirectML workers completed six ResNet-18 calibration jobs with four batches
+each. The newest job provided four held-out samples.
+
+| Model | Held-out MAE | Held-out RMSE |
+| --- | ---: | ---: |
+| Linear regression | 0.144 s | 0.212 s |
+| Random forest | 0.172 s | 0.194 s |
+
+The comparison used 32 image inputs from repeated fixtures in eight batches,
+with two runs per policy. Outputs matched within tolerance.
+
+| Policy | Median completion time |
+| --- | ---: |
+| `hardware_aware` | 8.95 s |
+| `predictive` | 7.71 s |
 
 ## Recover interrupted jobs
 
@@ -420,6 +476,13 @@ worker rejoin, retry exhaustion, lease expiry, and preservation of accepted
 results. Two additional end-to-end checks passed for a delayed signed reply and
 retry after a worker subprocess failure. The regression skipped three Compose
 checks and the optional GPU-provider test. Cross-device LAN testing remains open.
+
+Phase 11 regression passed 42 tests on Windows. It verified persisted execution
+timings, chronological held-out validation, model-based dispatch, invalid
+prediction and cold-worker fallbacks, and low-memory filtering. The suite
+skipped three Compose checks and the optional GPU-provider test. The separate
+CPU/DirectML experiment verified agreement with the hardware-aware baseline.
+Cross-device LAN validation remains open.
 
 ```powershell
 docker compose up --build --wait

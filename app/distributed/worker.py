@@ -37,6 +37,7 @@ class WorkerResult(BaseModel):
     error: str | None = None
     result: TaskResult | None = None
     result_sha256: SHA256 | None = None
+    execution_seconds: float | None = Field(default=None, gt=0, le=360, allow_inf_nan=False)
 
 
 class Worker:
@@ -89,6 +90,7 @@ class Worker:
             attempt=attempt, status=row["status"], error=row["error"],
             result=task_output.validate_json(row["result"]) if row["result"] else None,
             result_sha256=row["result_sha256"],
+            execution_seconds=row["execution_seconds"],
         )
 
     async def cancel(self, attempt: TaskAttempt, owner: UUID) -> WorkerResult:
