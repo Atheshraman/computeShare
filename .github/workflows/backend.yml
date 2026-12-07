@@ -1,0 +1,24 @@
+name: Backend
+on: [push, pull_request]
+
+jobs:
+  regression:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -v
+      - if: runner.os == 'Linux'
+        run: docker compose up --build --wait
+      - if: runner.os == 'Linux'
+        run: python -m pytest tests/e2e/test_compose.py -v
+        env:
+          COMPUTESHARE_TEST_COMPOSE: '1'
+      - if: runner.os == 'Linux' && always()
+        run: docker compose down

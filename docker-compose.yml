@@ -1,0 +1,25 @@
+x-node: &node
+  build: .
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).close()"]
+    interval: 2s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+
+services:
+  node-a:
+    <<: *node
+    environment:
+      COMPUTESHARE_NODE_NAME: node-a
+    ports: ["127.0.0.1:8001:8000"]
+  node-b:
+    <<: *node
+    environment:
+      COMPUTESHARE_NODE_NAME: node-b
+    ports: ["127.0.0.1:8002:8000"]
+  node-c:
+    <<: *node
+    environment:
+      COMPUTESHARE_NODE_NAME: node-c
+    ports: ["127.0.0.1:8003:8000"]
