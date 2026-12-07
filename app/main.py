@@ -1,18 +1,25 @@
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from http.client import HTTPException as PeerHTTPError
+from ipaddress import IPv4Address
 from pathlib import Path
 from time import monotonic
+from uuid import UUID
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.exceptions import HTTPException
 
+from app.discovery import (
+    Discovery, IncompatiblePeer, NodeIdentity, Peer, PeerTarget, is_lan_address, read_node,
+)
 from app.identity import load_node_id
 
 APP_VERSION = "0.1.0"
@@ -26,6 +33,14 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     node_name: str = Field(default="local", min_length=1, max_length=100)
     data_dir: Path = Path(".computeshare")
+    advertise_ip: IPv4Address | None = None
+
+    @field_validator("advertise_ip")
+    @classmethod
+    def require_lan_address(cls, value):
+        if value is not None and not is_lan_address(value):
+            raise ValueError("advertise_ip must be a private or loopback IPv4 address")
+        return value
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -44,11 +59,24 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.node_id = load_node_id(settings.data_dir)
         app.state.started_at = datetime.now(UTC)
         app.state.start_clock = monotonic()
-        log_event("node_started")
+        discovery = Discovery(
+            NodeIdentity(node_id=app.state.node_id, node_name=settings.node_name),
+            PROTOCOL_VERSION, settings.port,
+        )
+        app.state.discovery = discovery
         try:
+            if settings.advertise_ip is not None:
+                try:
+                    await discovery.start(settings.advertise_ip)
+                except (OSError, ValueError):
+                    logger.warning("mDNS unavailable. Manual peer connection remains available.")
+            log_event("node_started")
             yield
         finally:
-            log_event("node_stopped")
+            try:
+                await discovery.close()
+            finally:
+                log_event("node_stopped")
 
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
 
@@ -93,12 +121,51 @@ def create_app(settings: Settings) -> FastAPI:
     async def version() -> dict[str, str]:
         return {"app_version": APP_VERSION, "protocol_version": PROTOCOL_VERSION}
 
+    def require_local_operator(request: Request) -> None:
+        if request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+            raise HTTPException(403, "Peer registry changes require a local request")
+
+    @app.get("/api/v1/peers")
+    async def peers() -> list[Peer]:
+        return list(app.state.discovery.peers.values())
+
+    @app.get("/api/v1/peers/{node_id}")
+    async def peer_info(node_id: UUID) -> Peer:
+        peer = app.state.discovery.peers.get(node_id)
+        if peer is None:
+            raise HTTPException(404, "Peer not found")
+        return peer
+
+    @app.post("/api/v1/peers/connect")
+    async def connect_peer(target: PeerTarget, request: Request) -> Peer:
+        require_local_operator(request)
+        if not is_lan_address(target.host):
+            raise HTTPException(422, "A private or loopback IPv4 address is required")
+        discovery = app.state.discovery
+        try:
+            node = await asyncio.to_thread(read_node, target, PROTOCOL_VERSION)
+        except IncompatiblePeer:
+            raise HTTPException(409, "Incompatible peer protocol") from None
+        except (OSError, ValueError, PeerHTTPError):
+            raise HTTPException(502, "Unable to identify peer") from None
+        if node.node_id == discovery.node.node_id:
+            raise HTTPException(409, "Cannot connect a node to itself")
+        peer = Peer(**node.model_dump(), **target.model_dump(), source="manual", status="connected")
+        discovery.peers[node.node_id] = peer
+        return peer
+
+    @app.delete("/api/v1/peers/{node_id}", status_code=204)
+    async def remove_peer(node_id: UUID, request: Request) -> None:
+        require_local_operator(request)
+        if app.state.discovery.peers.pop(node_id, None) is None:
+            raise HTTPException(404, "Peer not found")
+
     return app
 
 
 def main() -> None:
     settings = Settings()
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
+    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, proxy_headers=False)
 
 
 if __name__ == "__main__":

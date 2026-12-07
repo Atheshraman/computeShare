@@ -2,7 +2,8 @@
 
 ComputeShare is a backend-first LAN computing project. The initial goal is to split
 independent inference inputs across local workers using a temporary job coordinator.
-The current implementation includes the development environment and node lifecycle.
+The current implementation includes the development environment, node lifecycle,
+and IPv4 peer discovery.
 
 ## Run locally on Windows
 
@@ -27,6 +28,36 @@ lifecycle events to the console. Environment variables take precedence over `.en
 The node UUID lives in SQLite under `COMPUTESHARE_DATA_DIR`. Give each instance a
 separate directory and port. API errors use an `error.message` response.
 
+## Discover LAN peers
+
+On each participating computer, set `COMPUTESHARE_HOST` and
+`COMPUTESHARE_ADVERTISE_IP` to that computer's private IPv4 address and start the
+backend. For manual registry changes on that same computer, also make the backend
+reachable on loopback by setting `COMPUTESHARE_HOST=0.0.0.0`. Set
+`COMPUTESHARE_ADVERTISE_IP` only when you want the backend to browse and advertise
+through mDNS. The peer registry reports advertised peers as `discovered` and
+marks them `offline` after Zeroconf removes the advertisement.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/v1/peers` | List known peers and their discovery status |
+| `GET /api/v1/peers/{node_id}` | Read one peer by UUID |
+| `POST /api/v1/peers/connect` | Register a private IPv4 peer after checking its protocol |
+| `DELETE /api/v1/peers/{node_id}` | Remove a registry entry |
+
+Send registry changes over loopback from the computer running that backend.
+The connect request accepts JSON such as `{"host":"192.168.1.20","port":8000}`.
+Manual connection verifies that the node responds at registration time.
+
+To exercise real multicast across three local processes, set
+`COMPUTESHARE_TEST_MDNS_IP` to the local IPv4 address of a multicast-capable
+interface and run `python -m pytest tests/e2e/test_discovery.py -v`.
+Phase 2 also requires a separate check on two physical computers on the same LAN.
+Compare the UUID each computer reports under `/api/v1/node/info` with the entry
+on the other computer under `/api/v1/peers`. Stop one backend and wait for its
+peer entry to become `offline`. Restart it with the same data directory and
+verify that the original UUID returns to `discovered`.
+
 ## Test the backend
 
 ```powershell
@@ -43,6 +74,9 @@ Compose checks are pending because Docker is unavailable on this host.
 Phase 1 verification on Windows with Python 3.11.16 passed seven tests. The
 process tests exercised all four endpoints, independent identities, persistence
 across restart, port conflicts, invalid configuration, and graceful shutdown.
+
+Phase 2 regression with Wi-Fi multicast enabled passed nine tests on the same
+Windows host. Three Compose checks and the two-computer LAN check remain pending.
 
 ```powershell
 docker compose up --build --wait
