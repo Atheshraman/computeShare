@@ -10,6 +10,7 @@ MAX_MATRIX_SIZE = 192
 MAX_VALUES = 8192
 MAX_FILE_BYTES = 256 * 1024
 MAX_FILE_BASE64 = ((MAX_FILE_BYTES + 2) // 3) * 4
+MAX_IMAGE_BATCH = 16
 
 Row = Annotated[list[FiniteFloat], Field(min_length=1, max_length=MAX_MATRIX_SIZE)]
 Matrix = Annotated[list[Row], Field(min_length=1, max_length=MAX_MATRIX_SIZE)]
@@ -67,8 +68,31 @@ class StatisticsTask(TaskInput):
     values: list[FiniteFloat] = Field(min_length=1, max_length=MAX_VALUES)
 
 
+class ClassificationTask(TaskInput):
+    kind: Literal["image_classification"]
+    model_id: str = Field(default="resnet18", pattern=r"^[a-z][a-z0-9-]{0,31}$")
+    model_version: str = Field(default="v1-7", pattern=r"^[a-z0-9][a-z0-9.-]{0,31}$")
+    images_base64: list[Annotated[str, Field(min_length=4, max_length=MAX_FILE_BASE64)]] = Field(
+        min_length=1, max_length=MAX_IMAGE_BATCH,
+    )
+    top_k: int = Field(default=5, ge=1, le=10)
+
+    @field_validator("images_base64")
+    @classmethod
+    def validate_images(cls, images: list[str]) -> list[str]:
+        for encoded in images:
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except ValueError:
+                raise ValueError("Expected a base64-encoded image") from None
+            if not 0 < len(data) <= MAX_FILE_BYTES:
+                raise ValueError("Image exceeds 256 KiB")
+        return images
+
+
 TaskSpec = Annotated[
-    MathTask | ChecksumTask | MatrixTask | StatisticsTask, Field(discriminator="kind"),
+    MathTask | ChecksumTask | MatrixTask | StatisticsTask | ClassificationTask,
+    Field(discriminator="kind"),
 ]
 task_input = TypeAdapter(TaskSpec)
 
@@ -101,13 +125,36 @@ class StatisticsResult(TaskOutput):
     mean: FiniteFloat
 
 
+class ImageClass(TaskOutput):
+    class_index: int = Field(ge=0, lt=1000)
+    synset: str = Field(pattern=r"^n[0-9]{8}$")
+    label: str = Field(min_length=1, max_length=256)
+    probability: float = Field(ge=0, le=1, allow_inf_nan=False)
+
+
+class ImagePrediction(TaskOutput):
+    image_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    classes: list[ImageClass] = Field(min_length=1, max_length=10)
+
+
+class ClassificationResult(TaskOutput):
+    kind: Literal["image_classification"]
+    model_id: str
+    model_version: str
+    model_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    labels_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    provider: Literal["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"]
+    predictions: list[ImagePrediction] = Field(min_length=1, max_length=MAX_IMAGE_BATCH)
+
+
 TaskResult = Annotated[
-    MathResult | ChecksumResult | MatrixResult | StatisticsResult, Field(discriminator="kind"),
+    MathResult | ChecksumResult | MatrixResult | StatisticsResult | ClassificationResult,
+    Field(discriminator="kind"),
 ]
 task_output = TypeAdapter(TaskResult)
 
 
-def execute(task: TaskSpec) -> TaskResult:
+def execute(task: MathTask | ChecksumTask | MatrixTask | StatisticsTask) -> TaskResult:
     match task:
         case MathTask(operation=operation, left=left, right=right):
             match operation:

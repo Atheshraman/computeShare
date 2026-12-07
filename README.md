@@ -4,7 +4,8 @@ ComputeShare is a backend-first LAN computing project. The initial goal is to sp
 independent inference inputs across local workers using a temporary job coordinator.
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
-local and distributed task execution, and verified job result aggregation.
+local and distributed task execution, verified result aggregation, and offline
+image classification.
 
 ## Run locally on Windows
 
@@ -141,6 +142,7 @@ Invoke-RestMethod -Uri "$base/$($task.task_id)/result"
 | `checksum` | `data_base64` containing up to 256 KiB of decoded file content |
 | `matrix_multiply` | Compatible rectangular `left` and `right` matrices with up to 192 rows and columns each |
 | `statistics` | `values` containing 1 to 8,192 finite numbers |
+| `image_classification` | `images_base64` with 1 to 16 PNG or JPEG images and an optional `top_k` of 1 to 10 |
 
 The default limits are 2 concurrent workers, 16 total queued or running tasks,
 15 seconds per execution, and 32 retained terminal tasks. Configure these with
@@ -215,6 +217,63 @@ corrupted result set. Existing Phase 6 results remain readable and have
 workload tests check computation accuracy against independently calculated
 expected outputs.
 
+## Classify images with ResNet-18
+
+Prepare the model cache once on each inference node. The installer downloads
+the pinned ONNX Model Zoo ResNet-18 and ImageNet labels, verifies both SHA-256
+digests, and moves verified files into the cache. A cache from another trusted
+node can be copied to an offline node. Inference reads the verified local cache
+and has no download step.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.inference.registry
+```
+
+The default cache is the `models` subdirectory of `COMPUTESHARE_DATA_DIR`.
+Pass `--directory` to the installer and set `COMPUTESHARE_MODEL_DIR` on the
+backend to use a different cache. From loopback, `GET /api/v1/models` reports
+cache integrity, the pinned model version, and the requested device.
+
+```powershell
+$image = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path 'sample.jpg').Path))
+$body = @{
+    kind = 'image_classification'
+    model_id = 'resnet18'
+    model_version = 'v1-7'
+    images_base64 = @($image)
+    top_k = 3
+} | ConvertTo-Json
+Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/v1/tasks' -Method Post -ContentType 'application/json' -Body $body
+```
+
+Submit the same task objects inside a distributed job's `tasks` array. Inputs
+are single-frame JPEG or PNG files up to 256 KiB decoded and 4,194,304 pixels
+each, with an aspect ratio up to 32:1. Use smaller batches when necessary to
+stay within the 1 MiB task body and 4 MiB job body limits. Outputs include the
+model and label digests, execution provider, input image digests, ImageNet
+class IDs, labels, and top-class probabilities, in input order.
+
+CPU is the default device. For GPU inference, install one ONNX Runtime
+distribution in a fresh environment and set the corresponding backend device.
+
+| Setting | Install | Runtime requirement |
+| --- | --- | --- |
+| `COMPUTESHARE_INFERENCE_DEVICE=dml` | `pip install -r requirements-directml.txt` | Windows with a DirectX 12 GPU |
+| `COMPUTESHARE_INFERENCE_DEVICE=cuda` | `pip install -r requirements-cuda.txt` | NVIDIA GPU and compatible CUDA 12 and cuDNN 9 libraries |
+
+If the requested provider cannot initialize, the task reports
+`inference_device_unavailable`. For CPU inference tests, set
+`COMPUTESHARE_TEST_MODEL_DIR` to the verified cache and run
+`python -m pytest tests/e2e/test_inference.py -v`. Set
+`COMPUTESHARE_TEST_CLASSIFICATION_1000=1` for the 100-input local and 1,000-input
+distributed tests. Set `COMPUTESHARE_TEST_GPU_DEVICE` to exercise a GPU runtime.
+To also check a known photograph, set `COMPUTESHARE_TEST_SAMPLE_IMAGE` to a
+local copy of the [PyTorch Hub Samoyed sample](https://github.com/pytorch/hub/blob/master/images/dog.jpg).
+
+Model and runtime references are available from the [ResNet-18 model card](https://huggingface.co/onnxmodelzoo/resnet18-v1-7),
+[ONNX Runtime DirectML documentation](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html),
+and [ONNX Runtime CUDA documentation](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html).
+
 ## Test the backend
 
 ```powershell
@@ -266,6 +325,13 @@ matched the reference values in input order. Integrity tests verified duplicate
 handling, rejection of incorrect task and attempt IDs and bad checksums, incomplete
 result handling, read-time corruption detection, and Phase 6 data migration.
 Three Compose checks were skipped. Cross-device LAN validation remains deferred.
+
+Phase 8 regression passed 29 tests on Windows. The CPU suite verified one real
+photo, 100 local inputs and 1,000 distributed inputs drawn from eight repeated
+test fixtures, and rejection of missing, corrupt, unsupported, and invalid
+inputs. A separate DirectML test passed with a mixed CPU/GPU job and checked
+probabilities within tolerance. The CPU suite skipped three Compose checks and
+the GPU-specific test. CUDA and cross-device LAN validation remain pending.
 
 ```powershell
 docker compose up --build --wait

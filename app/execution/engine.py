@@ -14,11 +14,13 @@ from pydantic import BaseModel, ValidationError
 
 from app.execution.operations import TaskResult, TaskSpec, task_output
 from app.execution.worker import COMPUTATION_FAILED
+from app.inference.registry import INFERENCE_EXIT_CODES
 from app.resources import ResourceMonitor
 
 logger = logging.getLogger("uvicorn.error")
 WORKER_ROOT = Path(__file__).resolve().parents[2]
 ACTIVE_STATES = {"queued", "running"}
+WORKER_INFERENCE_ERRORS = {code: name for name, code in INFERENCE_EXIT_CODES.items()}
 
 
 class TaskState(BaseModel):
@@ -42,9 +44,14 @@ class TaskFailure(Exception):
     pass
 
 
-async def execute_in_worker(task: TaskSpec, timeout: float) -> TaskResult:
+async def execute_in_worker(task: TaskSpec, timeout: float, model_dir: Path, device: str) -> TaskResult:
     # The fixed worker entry point receives validated JSON through stdin.
     env = {key: value for key, value in os.environ.items() if key.upper() in ("SYSTEMROOT", "WINDIR")}
+    env["COMPUTESHARE_WORKER_MODEL_DIR"] = str(model_dir.resolve())
+    env["COMPUTESHARE_WORKER_DEVICE"] = device
+    if device == "cuda":
+        env.update({key: value for key, value in os.environ.items()
+                    if key.upper() in ("PATH", "CUDA_PATH", "LD_LIBRARY_PATH")})
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         sys.executable, "-E", "-s", "-m", "app.execution.worker",
@@ -76,6 +83,8 @@ async def execute_in_worker(task: TaskSpec, timeout: float) -> TaskResult:
             await process.wait()
     if process.returncode == COMPUTATION_FAILED:
         raise TaskFailure("computation_failed")
+    if process.returncode in WORKER_INFERENCE_ERRORS:
+        raise TaskFailure(WORKER_INFERENCE_ERRORS[process.returncode])
     if process.returncode != 0:
         raise TaskFailure("worker_failed")
     try:
@@ -89,12 +98,14 @@ async def execute_in_worker(task: TaskSpec, timeout: float) -> TaskResult:
 
 class TaskEngine:
     def __init__(self, concurrency: int, capacity: int, timeout: float, history: int,
-                 resources: ResourceMonitor):
+                 resources: ResourceMonitor, model_dir: Path, inference_device: str):
         self.slots = asyncio.Semaphore(concurrency)
         self.capacity = capacity
         self.timeout = timeout
         self.history = history
         self.resources = resources
+        self.model_dir = model_dir
+        self.inference_device = inference_device
         self.records: dict[UUID, TaskRecord] = {}
         self.runners: dict[UUID, asyncio.Task] = {}
         self.finished: dict[UUID, None] = {}
@@ -131,7 +142,9 @@ class TaskEngine:
             record.state.started_at = datetime.now(UTC)
             self.resources.active_tasks += 1
             try:
-                record.result = await execute_in_worker(task, task.timeout_seconds or self.timeout)
+                record.result = await execute_in_worker(
+                    task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
+                )
             except TimeoutError:
                 self.finish(record, "timed_out", "execution_timeout")
             except TaskFailure as error:

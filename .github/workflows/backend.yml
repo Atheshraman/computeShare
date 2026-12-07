@@ -13,7 +13,11 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements-dev.txt
+      - if: runner.os == 'Linux'
+        run: python -m app.inference.registry
       - run: python -m pytest -v
+        env:
+          COMPUTESHARE_TEST_MODEL_DIR: ${{ runner.os == 'Linux' && '.computeshare/models' || '' }}
       - if: runner.os == 'Linux'
         run: docker compose up --build --wait
       - if: runner.os == 'Linux'

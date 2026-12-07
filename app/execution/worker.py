@@ -1,8 +1,11 @@
+import os
 import sys
+from pathlib import Path
 
 from pydantic import ValidationError
 
-from app.execution.operations import execute, task_input
+from app.execution.operations import ClassificationTask, execute, task_input
+from app.inference.registry import INFERENCE_EXIT_CODES, InferenceError
 
 COMPUTATION_FAILED = 2
 
@@ -10,7 +13,17 @@ COMPUTATION_FAILED = 2
 def main() -> int:
     try:
         task = task_input.validate_json(sys.stdin.buffer.read())
-        result = execute(task)
+        if isinstance(task, ClassificationTask):
+            from app.inference.classifier import classify
+
+            result = classify(
+                task, Path(os.environ["COMPUTESHARE_WORKER_MODEL_DIR"]),
+                os.environ["COMPUTESHARE_WORKER_DEVICE"],
+            )
+        else:
+            result = execute(task)
+    except InferenceError as error:
+        return INFERENCE_EXIT_CODES.get(str(error), INFERENCE_EXIT_CODES["inference_failed"])
     except (ArithmeticError, ValidationError, ValueError):
         return COMPUTATION_FAILED
     sys.stdout.buffer.write(result.model_dump_json().encode())

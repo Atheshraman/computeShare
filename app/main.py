@@ -7,6 +7,7 @@ from http.client import HTTPException as PeerHTTPError
 from ipaddress import IPv4Address
 from pathlib import Path
 from time import monotonic
+from typing import Literal
 from uuid import UUID
 
 import uvicorn
@@ -27,6 +28,7 @@ from app.distributed.worker import Worker, router as worker_router
 from app.execution.api import router as tasks_router
 from app.execution.engine import TaskEngine
 from app.identity import load_node_id
+from app.inference.api import router as models_router
 from app.network import Network, local_operator, router as network_router
 from app.resources import ResourceMonitor, router as resources_router
 
@@ -54,6 +56,8 @@ class Settings(BaseSettings):
     task_capacity: int = Field(default=16, ge=1, le=64)
     task_timeout: float = Field(default=15, ge=0.05, le=120)
     task_history: int = Field(default=32, ge=1, le=128)
+    model_dir: Path | None = None
+    inference_device: Literal["cpu", "cuda", "dml"] = "cpu"
 
     @field_validator("advertise_ip")
     @classmethod
@@ -96,7 +100,8 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.network = network
         tasks = TaskEngine(
             settings.task_concurrency, settings.task_capacity, settings.task_timeout,
-            settings.task_history, resources,
+            settings.task_history, resources, settings.model_dir or (settings.data_dir / "models"),
+            settings.inference_device,
         )
         app.state.tasks = tasks
         try:
@@ -180,6 +185,7 @@ def create_app(settings: Settings) -> FastAPI:
             raise HTTPException(403, "Resource views require a local request")
 
     app.include_router(resources_router, dependencies=[Depends(require_local_resources)])
+    app.include_router(models_router, dependencies=[Depends(require_local_resources)])
 
     @app.get("/api/v1/peers")
     async def peers() -> list[Peer]:

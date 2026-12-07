@@ -1,0 +1,2 @@
+-r requirements-base.txt
+onnxruntime-directml==1.24.4
