@@ -1,4 +1,5 @@
 from contextlib import closing
+from time import time
 from uuid import uuid4
 
 import pytest
@@ -63,3 +64,27 @@ def test_missing_and_corrupt_persisted_results_prevent_finalization(tmp_path):
                     store.db.execute("UPDATE job_tasks SET result='{}' WHERE id=?", (str(attempt.task_id),))
             store.finalize_job(job_id)
             assert store.get_job(job_id)["status"] == "failed"
+
+
+def test_expired_and_replaced_attempts_cannot_store_late_results(tmp_path):
+    spec = MathTask(kind="math", operation="add", left=1, right=2)
+    result = MathResult(kind="math", value=3)
+    checksum = sha256(result.model_dump_json())
+    worker_id = uuid4()
+    attempt = TaskAttempt(
+        job_id=uuid4(), task_id=uuid4(), attempt_id=uuid4(), input_sha256=sha256(spec.model_dump_json()),
+    )
+    with closing(JobStore(tmp_path)) as store:
+        store.create_job(attempt.job_id, [(attempt, worker_id, spec)])
+        store.start_job(attempt.job_id)
+        assert store.begin_attempt(attempt, worker_id, time() - 1, None, None)
+        with pytest.raises(IntegrityError, match="lease_expired"):
+            store.accept_result(attempt, worker_id, result, checksum)
+        store.fail_attempt(attempt, "lease_expired", retry=True)
+        replacement = attempt.model_copy(update={"attempt_id": uuid4()})
+        assert store.begin_attempt(replacement, worker_id, time() + 5, None, None)
+        with pytest.raises(IntegrityError, match="stale_task_attempt"):
+            store.accept_result(attempt, worker_id, result, checksum)
+        assert store.accept_result(replacement, worker_id, result, checksum)
+        assert not store.accept_result(replacement, worker_id, result, checksum)
+        assert store.progress(attempt.job_id)["completed"] == 1

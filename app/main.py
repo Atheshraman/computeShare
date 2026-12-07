@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     task_capacity: int = Field(default=16, ge=1, le=64)
     task_timeout: float = Field(default=15, ge=0.05, le=120)
     task_history: int = Field(default=32, ge=1, le=128)
+    task_retries: int = Field(default=2, ge=0, le=8)
+    task_lease_seconds: float = Field(default=180, ge=0.25, le=300)
+    retry_backoff_seconds: float = Field(default=0.25, ge=0.05, le=5)
+    worker_wait_seconds: float = Field(default=3, ge=0, le=30)
     model_dir: Path | None = None
     inference_device: Literal["cpu", "cuda", "dml"] = "cpu"
 
@@ -116,7 +120,10 @@ def create_app(settings: Settings) -> FastAPI:
                 cleanup.callback(store.close)
                 cleanup.push_async_callback(tasks.close)
                 worker = Worker(tasks, store)
-                coordinator = Coordinator(store, worker, network, settings.resource_max_age)
+                coordinator = Coordinator(
+                    store, worker, network, settings.resource_max_age, settings.task_retries,
+                    settings.task_lease_seconds, settings.retry_backoff_seconds, settings.worker_wait_seconds,
+                )
                 app.state.job_worker = worker
                 app.state.coordinator = coordinator
                 cleanup.push_async_callback(coordinator.close)
@@ -127,6 +134,7 @@ def create_app(settings: Settings) -> FastAPI:
                         logger.warning("mDNS unavailable. Manual peer connection remains available.")
                 await resources.start()
                 await network.start()
+                coordinator.recover()
                 log_event("node_started")
                 yield
         finally:

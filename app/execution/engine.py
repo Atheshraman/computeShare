@@ -111,13 +111,14 @@ class TaskEngine:
         self.finished: dict[UUID, None] = {}
 
     def submit(self, task: TaskSpec, *, task_id: UUID | None = None,
-               on_finish: Callable[[TaskRecord], None] | None = None) -> TaskState:
+               on_finish: Callable[[TaskRecord], None] | None = None,
+               deadline: float | None = None) -> TaskState:
         state = TaskState(
             task_id=task_id or uuid4(), kind=task.kind, status="queued", created_at=datetime.now(UTC),
         )
         record = TaskRecord(state, on_finish=on_finish)
         self.records[state.task_id] = record
-        runner = asyncio.create_task(self.run(task, record))
+        runner = asyncio.create_task(self.run(task, record, deadline))
         self.runners[state.task_id] = runner
         runner.add_done_callback(lambda _: self.runners.pop(state.task_id, None))
         return state
@@ -136,26 +137,28 @@ class TaskEngine:
             del self.finished[oldest]
             del self.records[oldest]
 
-    async def run(self, task: TaskSpec, record: TaskRecord) -> None:
-        async with self.slots:
-            record.state.status = "running"
-            record.state.started_at = datetime.now(UTC)
-            self.resources.active_tasks += 1
-            try:
-                record.result = await execute_in_worker(
-                    task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
-                )
-            except TimeoutError:
-                self.finish(record, "timed_out", "execution_timeout")
-            except TaskFailure as error:
-                self.finish(record, "failed", str(error))
-            except Exception:
-                logger.exception("Local worker execution failed for task %s", record.state.task_id)
-                self.finish(record, "failed", "worker_failed")
-            else:
-                self.finish(record, "completed")
-            finally:
-                self.resources.active_tasks -= 1
+    async def run(self, task: TaskSpec, record: TaskRecord, deadline: float | None = None) -> None:
+        try:
+            async with asyncio.timeout_at(deadline) as lease:
+                async with self.slots:
+                    record.state.status = "running"
+                    record.state.started_at = datetime.now(UTC)
+                    self.resources.active_tasks += 1
+                    try:
+                        record.result = await execute_in_worker(
+                            task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
+                        )
+                    finally:
+                        self.resources.active_tasks -= 1
+        except TimeoutError:
+            self.finish(record, "timed_out", "lease_expired" if lease.expired() else "execution_timeout")
+        except TaskFailure as error:
+            self.finish(record, "failed", str(error))
+        except Exception:
+            logger.exception("Local worker execution failed for task %s", record.state.task_id)
+            self.finish(record, "failed", "worker_failed")
+        else:
+            self.finish(record, "completed")
 
     def cancel(self, record: TaskRecord) -> asyncio.Task | None:
         if record.state.status not in ACTIVE_STATES:

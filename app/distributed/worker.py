@@ -1,11 +1,12 @@
 import asyncio
 from datetime import UTC, datetime
+from time import time
 from typing import Literal
 from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import AwareDatetime, BaseModel, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from app.discovery import Peer
 from app.distributed.integrity import SHA256, TaskAttempt, sha256
@@ -27,6 +28,7 @@ class WorkerRequest(BaseModel):
     receiver_id: UUID
     timestamp: AwareDatetime
     operation: Operation
+    lease_until: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class WorkerResult(BaseModel):
@@ -42,34 +44,45 @@ class Worker:
         self.engine = engine
         self.store = store
 
-    def submit(self, attempt: TaskAttempt, owner: UUID, spec: TaskSpec) -> WorkerResult:
-        existing = self.store.worker_task(attempt.task_id)
+    def submit(self, attempt: TaskAttempt, owner: UUID, spec: TaskSpec,
+               lease_until: float | None = None) -> WorkerResult:
+        existing = self.store.worker_task(attempt.attempt_id)
+        remaining = lease_until - time() if lease_until is not None else None
+        if remaining is not None and not 0 < remaining <= 360:
+            raise HTTPException(409, "Worker task lease is invalid or expired")
         encoded = spec.model_dump_json()
         if sha256(encoded) != attempt.input_sha256:
             raise HTTPException(409, "Worker input checksum mismatch")
         if existing is not None:
-            if existing["owner"] != str(owner) or existing["input"] != encoded:
+            if (
+                existing["owner"] != str(owner) or existing["input"] != encoded
+                or existing["lease_expires_at"] != lease_until
+            ):
                 raise HTTPException(409, "Worker task identifier is already in use")
             return self.status(attempt, owner)
-        if attempt.task_id in self.engine.records:
+        execution_id = self.store.worker_execution_id(attempt)
+        if execution_id in self.engine.records:
             raise HTTPException(409, "Task identifier is already in use")
         if spec.timeout_seconds is not None and spec.timeout_seconds > self.engine.timeout:
             raise HTTPException(422, "Worker timeout limit exceeded")
         if len(self.engine.runners) >= self.engine.capacity:
             raise HTTPException(429, "Worker queue is full")
-        self.store.add_worker_task(attempt, owner, encoded)
-        self.engine.submit(spec, task_id=attempt.task_id, on_finish=self.store.finish_worker_task)
+        self.store.add_worker_task(attempt, owner, encoded, execution_id, lease_until)
+        self.engine.submit(
+            spec, task_id=execution_id, on_finish=self.store.finish_worker_task,
+            deadline=asyncio.get_running_loop().time() + remaining if remaining is not None else None,
+        )
         return WorkerResult(attempt=attempt, status="queued")
 
     def status(self, attempt: TaskAttempt, owner: UUID) -> WorkerResult:
-        row = self.store.worker_task(attempt.task_id)
+        row = self.store.worker_task(attempt.attempt_id)
         if row is None or row["owner"] != str(owner):
             raise HTTPException(404, "Worker task not found")
-        if (row["job_id"], row["attempt_id"], row["input_sha256"]) != (
-            str(attempt.job_id), str(attempt.attempt_id), attempt.input_sha256,
+        if (row["job_id"], row["task_id"] or row["id"], row["input_sha256"]) != (
+            str(attempt.job_id), str(attempt.task_id), attempt.input_sha256,
         ):
             raise HTTPException(409, "Worker task attempt mismatch")
-        live = self.engine.records.get(attempt.task_id)
+        live = self.engine.records.get(UUID(row["id"]))
         if live is not None and live.state.status in ACTIVE_STATES:
             return WorkerResult(attempt=attempt, status=live.state.status)
         return WorkerResult(
@@ -81,7 +94,8 @@ class Worker:
     async def cancel(self, attempt: TaskAttempt, owner: UUID) -> WorkerResult:
         state = self.status(attempt, owner)
         if state.status in ACTIVE_STATES:
-            record = self.engine.records[attempt.task_id]
+            row = self.store.worker_task(attempt.attempt_id)
+            record = self.engine.records[UUID(row["id"])]
             runner = self.engine.cancel(record)
             if runner is not None:
                 await asyncio.shield(asyncio.gather(runner, return_exceptions=True))
@@ -123,11 +137,13 @@ async def handle(request: Request, operation: Operation, task_id: UUID | None = 
     ):
         raise HTTPException(409, "Worker request does not match this operation")
     if operation == "submit":
+        if envelope.lease_until is None:
+            raise HTTPException(422, "Worker task lease required")
         try:
             spec = task_input.validate_json(body)
         except ValidationError:
             raise HTTPException(422, "Invalid worker task input") from None
-        result = worker.submit(envelope.attempt, envelope.sender_id, spec)
+        result = worker.submit(envelope.attempt, envelope.sender_id, spec, envelope.lease_until)
     elif operation == "cancel":
         result = await worker.cancel(envelope.attempt, envelope.sender_id)
     else:
@@ -160,13 +176,13 @@ class WorkerRejected(Exception):
 
 
 async def call_worker(network: Network, peer: Peer, attempt: TaskAttempt, operation: Operation,
-                      spec: TaskSpec | None = None) -> WorkerResult:
+                      spec: TaskSpec | None = None, lease_until: float | None = None) -> WorkerResult:
     client = network.client
     if client is None:
         raise WorkerRejected("peer_communication_disabled")
     envelope = WorkerRequest(
         request_id=uuid4(), attempt=attempt, sender_id=network.discovery.node.node_id,
-        receiver_id=peer.node_id, timestamp=datetime.now(UTC), operation=operation,
+        receiver_id=peer.node_id, timestamp=datetime.now(UTC), operation=operation, lease_until=lease_until,
     )
     header = envelope.model_dump_json()
     body = spec.model_dump_json().encode() if spec is not None else b""

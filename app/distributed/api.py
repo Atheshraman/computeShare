@@ -93,6 +93,14 @@ async def task_result(job_id: UUID, task_id: UUID, current: Coordinator = Depend
     return task_output.validate_json(row["result"])
 
 
+@router.get("/{job_id}/tasks/{task_id}/attempts")
+async def task_attempts(job_id: UUID, task_id: UUID,
+                        current: Coordinator = Depends(coordinator)) -> list[dict]:
+    if current.store.task(job_id, task_id) is None:
+        raise HTTPException(404, "Job task not found")
+    return current.store.attempts(job_id, task_id)
+
+
 @router.get("/{job_id}/result")
 async def job_result(job_id: UUID, current: Coordinator = Depends(coordinator)) -> StreamingResponse:
     job = require_job(current, job_id)

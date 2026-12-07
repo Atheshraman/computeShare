@@ -1,6 +1,8 @@
 import sqlite3
 from datetime import UTC, datetime
+from collections.abc import Sequence
 from pathlib import Path
+from time import time
 from uuid import UUID
 
 from app.distributed.integrity import IntegrityError, TaskAttempt, sha256, validate_result
@@ -49,30 +51,53 @@ class JobStore:
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, input TEXT NOT NULL,
                 status TEXT NOT NULL, result TEXT, error TEXT
             );
+            CREATE TABLE IF NOT EXISTS job_peers (
+                job_id TEXT NOT NULL REFERENCES jobs(id), peer_id TEXT NOT NULL, peer TEXT NOT NULL,
+                PRIMARY KEY (job_id, peer_id)
+            );
+            CREATE TABLE IF NOT EXISTS task_attempts (
+                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES job_tasks(id), worker_id TEXT NOT NULL,
+                started_at TEXT NOT NULL, lease_expires_at REAL NOT NULL,
+                status TEXT NOT NULL, error TEXT, finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS attempts_by_task ON task_attempts (task_id, started_at);
         """)
         with self.db:
             self.add_columns("jobs", {
                 "expected_tasks": "INTEGER", "scheduler": "TEXT NOT NULL DEFAULT 'round_robin'",
+                "include_local": "INTEGER", "use_peers": "INTEGER",
             })
             self.add_columns("job_tasks", {
                 "attempt_id": "TEXT", "input_sha256": "TEXT", "result_sha256": "TEXT", "accepted_at": "TEXT",
                 "workload_key": "TEXT", "estimated_seconds": "REAL", "elapsed_seconds": "REAL",
+                "attempt_count": "INTEGER NOT NULL DEFAULT 0", "lease_expires_at": "REAL",
             })
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS task_timings ON job_tasks (worker_id, workload_key, accepted_at DESC)"
             )
             self.add_columns("worker_tasks", {
                 "job_id": "TEXT", "attempt_id": "TEXT", "input_sha256": "TEXT",
-                "result_sha256": "TEXT",
+                "result_sha256": "TEXT", "task_id": "TEXT", "lease_expires_at": "REAL",
             })
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS worker_attempt_id ON worker_tasks (attempt_id)")
             self.db.execute(
                 "UPDATE jobs SET status='failed', error='coordinator_restarted', finished_at=? "
-                "WHERE status IN ('queued', 'running')", (timestamp(),),
+                "WHERE status IN ('queued', 'running') AND include_local IS NULL", (timestamp(),),
             )
             self.db.execute(
                 "UPDATE job_tasks SET status='failed', error='coordinator_restarted' "
-                "WHERE status IN ('queued', 'running')"
+                "WHERE status IN ('queued', 'running') AND job_id IN "
+                "(SELECT id FROM jobs WHERE include_local IS NULL AND error='coordinator_restarted')"
             )
+            self.db.execute(
+                "UPDATE task_attempts SET status='failed', error='coordinator_restarted', finished_at=? "
+                "WHERE status='running'", (timestamp(),),
+            )
+            self.db.execute(
+                "UPDATE job_tasks SET status='queued', error='coordinator_restarted', lease_expires_at=NULL "
+                "WHERE status='running'"
+            )
+            self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
             self.db.execute(
                 "UPDATE worker_tasks SET status='failed', error='worker_restarted' "
                 "WHERE status IN ('queued', 'running')"
@@ -86,12 +111,15 @@ class JobStore:
 
     def create_job(self, job_id: UUID, assignments: list[tuple[TaskAttempt, UUID, TaskSpec]],
                    scheduler: str = "round_robin",
-                   estimates: list[tuple[str, float | None]] | None = None) -> None:
+                   estimates: list[tuple[str, float | None]] | None = None, *,
+                   include_local: bool | None = None, use_peers: bool | None = None,
+                   peers: Sequence[tuple[UUID, str]] = ()) -> None:
         measurements = estimates if estimates is not None else [(None, None)] * len(assignments)
         with self.db:
             self.db.execute(
-                "INSERT INTO jobs (id, status, created_at, expected_tasks, scheduler) VALUES (?, 'queued', ?, ?, ?)",
-                (str(job_id), timestamp(), len(assignments), scheduler),
+                "INSERT INTO jobs (id, status, created_at, expected_tasks, scheduler, include_local, use_peers) "
+                "VALUES (?, 'queued', ?, ?, ?, ?, ?)",
+                (str(job_id), timestamp(), len(assignments), scheduler, include_local, use_peers),
             )
             self.db.executemany(
                 "INSERT INTO job_tasks "
@@ -102,6 +130,26 @@ class JobStore:
                  for position, ((attempt, worker_id, spec), (key, seconds))
                  in enumerate(zip(assignments, measurements, strict=True))),
             )
+            self.db.executemany(
+                "INSERT INTO job_peers (job_id, peer_id, peer) VALUES (?, ?, ?)",
+                ((str(job_id), str(peer_id), peer) for peer_id, peer in peers),
+            )
+
+    def recoverable_jobs(self) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM jobs WHERE status='queued' AND include_local IS NOT NULL ORDER BY created_at"
+        ).fetchall()
+
+    def saved_peers(self, job_id: UUID) -> list[str]:
+        return [row["peer"] for row in self.db.execute(
+            "SELECT peer FROM job_peers WHERE job_id=?", (str(job_id),),
+        )]
+
+    def unfinished_tasks(self, job_id: UUID) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM job_tasks WHERE job_id=? AND status='queued' ORDER BY position",
+            (str(job_id),),
+        ).fetchall()
 
     def get_job(self, job_id: UUID) -> dict | None:
         row = self.db.execute("SELECT * FROM jobs WHERE id=?", (str(job_id),)).fetchone()
@@ -118,7 +166,7 @@ class JobStore:
     def tasks(self, job_id: UUID) -> list[dict]:
         return [dict(row) for row in self.db.execute(
             "SELECT id, position, worker_id, status, error, attempt_id, input_sha256, result_sha256, accepted_at, "
-            "estimated_seconds, elapsed_seconds FROM job_tasks "
+            "estimated_seconds, elapsed_seconds, attempt_count, lease_expires_at FROM job_tasks "
             "WHERE job_id=? ORDER BY position", (str(job_id),),
         )]
 
@@ -144,6 +192,50 @@ class JobStore:
                 (status, error, str(attempt.task_id), str(attempt.job_id), str(attempt.attempt_id)),
             )
 
+    def begin_attempt(self, attempt: TaskAttempt, worker_id: UUID, lease_until: float,
+                      estimated_seconds: float | None, peer: str | None) -> bool:
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE job_tasks SET status='running', error=NULL, attempt_id=?, worker_id=?, "
+                "attempt_count=attempt_count+1, lease_expires_at=?, estimated_seconds=? "
+                "WHERE id=? AND job_id=? AND status='queued' "
+                "AND EXISTS (SELECT 1 FROM jobs WHERE id=job_tasks.job_id AND status='running')",
+                (str(attempt.attempt_id), str(worker_id), lease_until, estimated_seconds,
+                 str(attempt.task_id), str(attempt.job_id)),
+            ).rowcount
+            if changed:
+                self.db.execute(
+                    "INSERT INTO task_attempts (id, task_id, worker_id, started_at, lease_expires_at, status) "
+                    "VALUES (?, ?, ?, ?, ?, 'running')",
+                    (str(attempt.attempt_id), str(attempt.task_id), str(worker_id), timestamp(), lease_until),
+                )
+                if peer is not None:
+                    self.db.execute(
+                        "INSERT INTO job_peers (job_id, peer_id, peer) VALUES (?, ?, ?) "
+                        "ON CONFLICT(job_id, peer_id) DO UPDATE SET peer=excluded.peer",
+                        (str(attempt.job_id), str(worker_id), peer),
+                    )
+        return bool(changed)
+
+    def attempts(self, job_id: UUID, task_id: UUID) -> list[dict]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT task_attempts.* FROM task_attempts JOIN job_tasks ON job_tasks.id=task_attempts.task_id "
+            "WHERE job_tasks.job_id=? AND task_id=? ORDER BY started_at, task_attempts.id",
+            (str(job_id), str(task_id)),
+        )]
+
+    def fail_attempt(self, attempt: TaskAttempt, error: str, retry: bool) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE job_tasks SET status=?, error=?, lease_expires_at=NULL "
+                "WHERE id=? AND attempt_id=? AND status='running'",
+                ("queued" if retry else "failed", error, str(attempt.task_id), str(attempt.attempt_id)),
+            )
+            self.db.execute(
+                "UPDATE task_attempts SET status='failed', error=?, finished_at=? "
+                "WHERE id=? AND status='running'", (error, timestamp(), str(attempt.attempt_id)),
+            )
+
     def accept_result(self, attempt: TaskAttempt, worker_id: UUID,
                       result: TaskResult, result_sha256: str, elapsed_seconds: float | None = None) -> bool:
         encoded = result.model_dump_json()
@@ -163,15 +255,22 @@ class JobStore:
                 raise IntegrityError("conflicting_task_result")
             if row["status"] != "running":
                 raise IntegrityError("inactive_task_attempt")
+            if row["lease_expires_at"] is not None and row["lease_expires_at"] <= time():
+                raise IntegrityError("lease_expired")
             validate_result(task_input.validate_json(row["input"]), result)
             changed = self.db.execute(
                 "UPDATE job_tasks SET status='completed', result=?, result_sha256=?, accepted_at=?, elapsed_seconds=?, error=NULL "
                 "WHERE id=? AND attempt_id=? AND status='running' "
+                "AND (lease_expires_at IS NULL OR lease_expires_at > ?) "
                 "AND EXISTS (SELECT 1 FROM jobs WHERE id=job_tasks.job_id AND status='running')",
-                (encoded, result_sha256, timestamp(), elapsed_seconds, str(attempt.task_id), str(attempt.attempt_id)),
+                (encoded, result_sha256, timestamp(), elapsed_seconds, str(attempt.task_id), str(attempt.attempt_id), time()),
             ).rowcount
             if changed != 1:
-                raise IntegrityError("inactive_task_attempt")
+                raise IntegrityError("lease_expired" if row["lease_expires_at"] is not None else "inactive_task_attempt")
+            self.db.execute(
+                "UPDATE task_attempts SET status='completed', finished_at=? WHERE id=? AND status='running'",
+                (timestamp(), str(attempt.attempt_id)),
+            )
             return True
 
     def measured_seconds(self, worker_id: UUID, workload_key: str) -> float | None:
@@ -216,7 +315,12 @@ class JobStore:
             ).rowcount
             if changed:
                 self.db.execute(
-                    "UPDATE job_tasks SET status=?, error=? "
+                    "UPDATE task_attempts SET status=?, error=?, finished_at=? WHERE status='running' "
+                    "AND task_id IN (SELECT id FROM job_tasks WHERE job_id=?)",
+                    (status, error, timestamp(), str(job_id)),
+                )
+                self.db.execute(
+                    "UPDATE job_tasks SET status=?, error=?, lease_expires_at=NULL "
                     "WHERE job_id=? AND status IN ('queued', 'running')",
                     (status, error, str(job_id)),
                 )
@@ -248,18 +352,24 @@ class JobStore:
             ):
                 raise IntegrityError("result_checksum_mismatch")
 
-    def worker_task(self, task_id: UUID) -> sqlite3.Row | None:
+    def worker_task(self, attempt_id: UUID) -> sqlite3.Row | None:
         return self.db.execute(
-            "SELECT * FROM worker_tasks WHERE id=?", (str(task_id),),
+            "SELECT * FROM worker_tasks WHERE attempt_id=?", (str(attempt_id),),
         ).fetchone()
 
-    def add_worker_task(self, attempt: TaskAttempt, owner: UUID, spec: str) -> None:
+    def worker_execution_id(self, attempt: TaskAttempt) -> UUID:
+        if self.db.execute("SELECT 1 FROM worker_tasks WHERE id=?", (str(attempt.task_id),)).fetchone():
+            return attempt.attempt_id
+        return attempt.task_id
+
+    def add_worker_task(self, attempt: TaskAttempt, owner: UUID, spec: str, execution_id: UUID,
+                        lease_until: float | None) -> None:
         with self.db:
             self.db.execute(
-                "INSERT INTO worker_tasks (id, owner, input, status, job_id, attempt_id, input_sha256) "
-                "VALUES (?, ?, ?, 'queued', ?, ?, ?)",
-                (str(attempt.task_id), str(owner), spec, str(attempt.job_id),
-                 str(attempt.attempt_id), attempt.input_sha256),
+                "INSERT INTO worker_tasks (id, owner, input, status, job_id, attempt_id, input_sha256, task_id, lease_expires_at) "
+                "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+                (str(execution_id), str(owner), spec, str(attempt.job_id), str(attempt.attempt_id),
+                 attempt.input_sha256, str(attempt.task_id), lease_until),
             )
 
     def finish_worker_task(self, record: TaskRecord) -> None:

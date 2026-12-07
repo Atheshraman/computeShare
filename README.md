@@ -5,7 +5,7 @@ independent inference inputs across local workers using a temporary job coordina
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
 local and distributed task execution, verified result aggregation, offline
-image classification, and hardware-aware scheduling.
+image classification, hardware-aware scheduling, and job failure recovery.
 
 ## Run locally on Windows
 
@@ -177,6 +177,7 @@ Invoke-RestMethod -Uri "$jobs/$($job.id)/progress"
 | `GET /api/v1/jobs/{job_id}` | Read ordered task assignments and statuses |
 | `GET /api/v1/jobs/{job_id}/progress` | Count queued, running, completed, failed, and cancelled tasks |
 | `GET /api/v1/jobs/{job_id}/tasks/{task_id}/result` | Fetch one accepted worker result |
+| `GET /api/v1/jobs/{job_id}/tasks/{task_id}/attempts` | Read attempt IDs, leases, worker IDs, and failure reasons |
 | `GET /api/v1/jobs/{job_id}/result` | Download the complete result set in input order |
 | `POST /api/v1/jobs/{job_id}/cancel` | Cancel a job and request cancellation of running assignments |
 
@@ -190,10 +191,8 @@ The coordinator sends signed requests to `POST /api/v1/worker/tasks`, polls
 `GET /api/v1/worker/tasks/{task_id}`, and uses
 `POST /api/v1/worker/tasks/{task_id}/cancel` to stop worker tasks. Polling replies
 carry the results. Use the same build on every node so the signed requests and
-responses include the required attempt fields. A rejected assignment is recorded
-as failed. On a coordinator
-restart, unfinished jobs fail explicitly and completed results remain readable.
-Automatic reassignment and restart recovery are planned for Phase 10.
+responses include the required attempt and lease fields. Retryable worker
+failures trigger reassignment. Permanent errors are recorded on the task.
 
 Set `COMPUTESHARE_TEST_100_TASKS=1` when running
 `python -m pytest tests/e2e/test_jobs.py -v` to exercise 100-task jobs in
@@ -324,6 +323,32 @@ DirectML worker in each run.
 
 The physical multi-computer LAN benchmark remains open.
 
+## Recover interrupted jobs
+
+Each dispatch has a finite lease and a unique attempt ID. The coordinator and
+worker enforce the lease, and the coordinator accepts results only for the
+current attempt. A retry keeps the logical task ID and uses a new attempt ID.
+Worker loss, an unreachable endpoint, a full worker queue, and execution or
+lease timeout can be retried. Invalid inputs and integrity failures end the
+affected task immediately. A retry prefers another compatible worker when one
+is available.
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `COMPUTESHARE_TASK_RETRIES` | 2 | Number of retries after the initial attempt |
+| `COMPUTESHARE_TASK_LEASE_SECONDS` | 180 | Maximum time from dispatch to accepting a result |
+| `COMPUTESHARE_RETRY_BACKOFF_SECONDS` | 0.25 | Initial delay, doubled on consecutive retries up to five seconds |
+| `COMPUTESHARE_WORKER_WAIT_SECONDS` | 3 | How long a pending task looks for a compatible available worker before failing |
+
+Restart the same coordinator with the same data directory and peer secret to
+resume an interrupted job. It restores known worker endpoints, confirms them
+through signed heartbeats, and resumes unfinished tasks within the remaining
+retry budget. Previously accepted outputs remain available. A disconnected
+worker can still finish its old attempt, and its result is rejected when that
+attempt has expired or been replaced. Keep participating devices' clocks
+synchronized for lease and request expiry. Older completed jobs remain
+readable. Automatic takeover by a different coordinator is outside this phase.
+
 ## Test the backend
 
 ```powershell
@@ -388,6 +413,13 @@ layouts, compatibility and memory filtering, timing persistence, and weighted
 assignment after a controlled worker delay. The regression suite skipped three
 Compose checks and the optional GPU-provider test. The separate CPU/DirectML
 benchmark verified matching results under all three policies.
+
+Phase 10 regression passed 37 tests on Windows with Wi-Fi multicast and CPU
+inference enabled. The suite exercised worker and coordinator process failure,
+worker rejoin, retry exhaustion, lease expiry, and preservation of accepted
+results. Two additional end-to-end checks passed for a delayed signed reply and
+retry after a worker subprocess failure. The regression skipped three Compose
+checks and the optional GPU-provider test. Cross-device LAN testing remains open.
 
 ```powershell
 docker compose up --build --wait

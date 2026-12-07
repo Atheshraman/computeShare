@@ -37,7 +37,8 @@ def wait_for(read, ready):
 
 
 @contextmanager
-def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, settings=None, bootstrap=None):
+def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, settings=None,
+             bootstrap=None, on_process=None):
     if port is None:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -67,6 +68,8 @@ def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, setti
         )
     try:
         node = wait_for(lambda: request(port, "node/info"), bool)
+        if on_process is not None:
+            on_process(process)
         yield port, node["node_id"]
     finally:
         if process.poll() is None:

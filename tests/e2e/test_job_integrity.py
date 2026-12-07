@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from time import sleep
 from urllib.error import HTTPError
 from uuid import UUID, uuid4
 
@@ -16,7 +17,7 @@ from .test_tasks import matrix_task
 
 
 @contextmanager
-def result_fixture():
+def result_fixture(*, delayed_result=None):
     peer_id = str(uuid4())
 
     class WorkerFixture(BaseHTTPRequestHandler):
@@ -33,6 +34,20 @@ def result_fixture():
         def do_GET(self):
             if self.path == "/api/v1/version":
                 self.reply({"protocol_version": "1.0"})
+            elif delayed_result is not None and self.path.startswith("/api/v1/worker/tasks/"):
+                envelope = json.loads(self.headers["X-ComputeShare-Worker-Request"])
+                sleep(5)
+                result = {"kind": "math", "value": 999.0}
+                checksum = hashlib.sha256(json.dumps(result, separators=(",", ":")).encode()).hexdigest()
+                try:
+                    self.reply({
+                        "attempt": envelope["attempt"], "status": "completed",
+                        "result": result, "result_sha256": checksum,
+                    }, b"worker:response:" + UUID(envelope["request_id"]).bytes)
+                except OSError:
+                    pass
+                finally:
+                    delayed_result.set()
             else:
                 self.reply({"node_id": peer_id, "node_name": "integrity-fixture"})
 
@@ -49,6 +64,12 @@ def result_fixture():
             assert self.headers[SIGNATURE] == sign(b"worker:request:", header.encode() + b"\n" + body)
             envelope = json.loads(header)
             attempt = envelope["attempt"]
+            if delayed_result is not None:
+                self.reply({
+                    "attempt": attempt,
+                    "status": "cancelled" if envelope["operation"] == "cancel" else "running",
+                }, b"worker:response:" + UUID(envelope["request_id"]).bytes)
+                return
             selector = int(json.loads(body)["left"])
             result = {"kind": "math", "value": float(selector * 2)}
             checksum = hashlib.sha256(json.dumps(result, separators=(",", ":")).encode()).hexdigest()
