@@ -51,10 +51,16 @@ class JobStore:
             );
         """)
         with self.db:
-            self.add_columns("jobs", {"expected_tasks": "INTEGER"})
+            self.add_columns("jobs", {
+                "expected_tasks": "INTEGER", "scheduler": "TEXT NOT NULL DEFAULT 'round_robin'",
+            })
             self.add_columns("job_tasks", {
                 "attempt_id": "TEXT", "input_sha256": "TEXT", "result_sha256": "TEXT", "accepted_at": "TEXT",
+                "workload_key": "TEXT", "estimated_seconds": "REAL", "elapsed_seconds": "REAL",
             })
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS task_timings ON job_tasks (worker_id, workload_key, accepted_at DESC)"
+            )
             self.add_columns("worker_tasks", {
                 "job_id": "TEXT", "attempt_id": "TEXT", "input_sha256": "TEXT",
                 "result_sha256": "TEXT",
@@ -78,19 +84,23 @@ class JobStore:
             if name not in existing:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
-    def create_job(self, job_id: UUID, assignments: list[tuple[TaskAttempt, UUID, TaskSpec]]) -> None:
+    def create_job(self, job_id: UUID, assignments: list[tuple[TaskAttempt, UUID, TaskSpec]],
+                   scheduler: str = "round_robin",
+                   estimates: list[tuple[str, float | None]] | None = None) -> None:
+        measurements = estimates if estimates is not None else [(None, None)] * len(assignments)
         with self.db:
             self.db.execute(
-                "INSERT INTO jobs (id, status, created_at, expected_tasks) VALUES (?, 'queued', ?, ?)",
-                (str(job_id), timestamp(), len(assignments)),
+                "INSERT INTO jobs (id, status, created_at, expected_tasks, scheduler) VALUES (?, 'queued', ?, ?, ?)",
+                (str(job_id), timestamp(), len(assignments), scheduler),
             )
             self.db.executemany(
                 "INSERT INTO job_tasks "
-                "(id, job_id, position, worker_id, input, status, attempt_id, input_sha256) "
-                "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
+                "(id, job_id, position, worker_id, input, status, attempt_id, input_sha256, workload_key, estimated_seconds) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
                 ((str(attempt.task_id), str(job_id), position, str(worker_id), spec.model_dump_json(),
-                  str(attempt.attempt_id), attempt.input_sha256)
-                 for position, (attempt, worker_id, spec) in enumerate(assignments)),
+                  str(attempt.attempt_id), attempt.input_sha256, key, seconds)
+                 for position, ((attempt, worker_id, spec), (key, seconds))
+                 in enumerate(zip(assignments, measurements, strict=True))),
             )
 
     def get_job(self, job_id: UUID) -> dict | None:
@@ -107,7 +117,8 @@ class JobStore:
 
     def tasks(self, job_id: UUID) -> list[dict]:
         return [dict(row) for row in self.db.execute(
-            "SELECT id, position, worker_id, status, error, attempt_id, input_sha256, result_sha256, accepted_at FROM job_tasks "
+            "SELECT id, position, worker_id, status, error, attempt_id, input_sha256, result_sha256, accepted_at, "
+            "estimated_seconds, elapsed_seconds FROM job_tasks "
             "WHERE job_id=? ORDER BY position", (str(job_id),),
         )]
 
@@ -134,7 +145,7 @@ class JobStore:
             )
 
     def accept_result(self, attempt: TaskAttempt, worker_id: UUID,
-                      result: TaskResult, result_sha256: str) -> bool:
+                      result: TaskResult, result_sha256: str, elapsed_seconds: float | None = None) -> bool:
         encoded = result.model_dump_json()
         if sha256(encoded) != result_sha256:
             raise IntegrityError("result_checksum_mismatch")
@@ -154,14 +165,31 @@ class JobStore:
                 raise IntegrityError("inactive_task_attempt")
             validate_result(task_input.validate_json(row["input"]), result)
             changed = self.db.execute(
-                "UPDATE job_tasks SET status='completed', result=?, result_sha256=?, accepted_at=?, error=NULL "
+                "UPDATE job_tasks SET status='completed', result=?, result_sha256=?, accepted_at=?, elapsed_seconds=?, error=NULL "
                 "WHERE id=? AND attempt_id=? AND status='running' "
                 "AND EXISTS (SELECT 1 FROM jobs WHERE id=job_tasks.job_id AND status='running')",
-                (encoded, result_sha256, timestamp(), str(attempt.task_id), str(attempt.attempt_id)),
+                (encoded, result_sha256, timestamp(), elapsed_seconds, str(attempt.task_id), str(attempt.attempt_id)),
             ).rowcount
             if changed != 1:
                 raise IntegrityError("inactive_task_attempt")
             return True
+
+    def measured_seconds(self, worker_id: UUID, workload_key: str) -> float | None:
+        return self.db.execute(
+            "SELECT avg(elapsed_seconds) FROM ("
+            "SELECT elapsed_seconds FROM job_tasks WHERE worker_id=? AND workload_key=? "
+            "AND elapsed_seconds IS NOT NULL AND status='completed' ORDER BY accepted_at DESC LIMIT 8)",
+            (str(worker_id), workload_key),
+        ).fetchone()[0]
+
+    def pending_seconds(self) -> dict[UUID, float]:
+        return {
+            UUID(row["worker_id"]): row["seconds"]
+            for row in self.db.execute(
+                "SELECT worker_id, sum(coalesce(estimated_seconds, 0.3)) AS seconds "
+                "FROM job_tasks WHERE status IN ('queued', 'running') GROUP BY worker_id"
+            )
+        }
 
     def result_rows(self, job_id: UUID):
         cursor = self.db.execute(

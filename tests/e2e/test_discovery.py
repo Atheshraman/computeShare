@@ -37,7 +37,7 @@ def wait_for(read, ready):
 
 
 @contextmanager
-def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, settings=None):
+def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, settings=None, bootstrap=None):
     if port is None:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -57,6 +57,8 @@ def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, setti
     command = ["-m", "app.main"]
     if incompatible:
         command = ["-c", "from app import main; main.PROTOCOL_VERSION = '99'; main.main()"]
+    if bootstrap is not None:
+        command = ["-c", bootstrap]
     log_path = tmp_path / f"{name}.log"
     with log_path.open("w") as log:
         process = subprocess.Popen(

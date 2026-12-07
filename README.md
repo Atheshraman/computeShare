@@ -4,8 +4,8 @@ ComputeShare is a backend-first LAN computing project. The initial goal is to sp
 independent inference inputs across local workers using a temporary job coordinator.
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
-local and distributed task execution, verified result aggregation, and offline
-image classification.
+local and distributed task execution, verified result aggregation, offline
+image classification, and hardware-aware scheduling.
 
 ## Run locally on Windows
 
@@ -158,8 +158,8 @@ Start the participating backends with the same peer secret and confirm the
 coordinator sees peers as `AVAILABLE` under `GET /api/v1/network/peers`.
 Submit the job to a coordinator's loopback interface. Each entry in `tasks` is
 an independent Phase 5 operation. The coordinator assigns the entries in input
-order, cycling through the local worker and available peers. Different workers
-execute their assigned tasks concurrently.
+order with round-robin scheduling by default. Different workers execute their
+assigned tasks concurrently.
 
 ```powershell
 $jobs = 'http://127.0.0.1:8000/api/v1/jobs'
@@ -274,6 +274,56 @@ Model and runtime references are available from the [ResNet-18 model card](https
 [ONNX Runtime DirectML documentation](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html),
 and [ONNX Runtime CUDA documentation](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html).
 
+## Choose and benchmark a scheduler
+
+Set `scheduler` in the job request. All three policies preserve the input order
+in the aggregate output.
+
+| Policy | Allocation |
+| --- | --- |
+| `round_robin` | Cycle through eligible targets in a fixed order. This remains the default. |
+| `equal` | Give each target an equal-sized contiguous block, with at most one extra task per target. |
+| `hardware_aware` | Choose the compatible worker with the earliest estimated finish after accounting for queued work. |
+
+The hardware-aware policy uses current signed telemetry. It filters out stale
+readings, workers below the task's estimated RAM requirement, and image workers
+without the exact verified model and an initialized execution provider. When
+GPU memory measurements are available, it also screens image tasks against a
+VRAM estimate. CUDA requires measurable VRAM. DirectML can use a host RAM
+estimate when GPU telemetry is unavailable. These are scheduling estimates.
+Each coordinator checks compatibility again before dispatching an assignment.
+
+For a worker and workload with no timing history, the scheduler estimates cost
+from the workload, utilization, CPU cores, inference device, and peer latency.
+Once timings are available, it uses up to eight recent successful samples for
+that worker and workload shape. Samples include dispatch, worker startup, and
+result polling. Job details expose `estimated_seconds` and `elapsed_seconds`
+per task. A job returns HTTP 503 if any task has no compatible worker at
+submission time.
+
+Save a job request as `job.json` and run the comparison against the coordinator
+on the same computer. The command reports wall-clock time, worker assignments,
+and median time per policy. It verifies that the result sets agree, with a
+numerical tolerance for image probabilities.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.distributed.benchmark job.json --port 8000 --rounds 3
+```
+
+A Windows benchmark ran 80 ResNet-18 inputs from repeated fixtures in ten batches using one CPU
+backend and one DirectML backend on the same computer. The table reports
+median end-to-end time over two runs per policy. The result sets matched
+within tolerance. The hardware-aware policy assigned four batches to the
+DirectML worker in each run.
+
+| Policy | Median completion time |
+| --- | ---: |
+| `round_robin` | 11.57 s |
+| `equal` | 11.56 s |
+| `hardware_aware` | 9.57 s |
+
+The physical multi-computer LAN benchmark remains open.
+
 ## Test the backend
 
 ```powershell
@@ -332,6 +382,12 @@ test fixtures, and rejection of missing, corrupt, unsupported, and invalid
 inputs. A separate DirectML test passed with a mixed CPU/GPU job and checked
 probabilities within tolerance. The CPU suite skipped three Compose checks and
 the GPU-specific test. CUDA and cross-device LAN validation remain pending.
+
+Phase 9 regression passed 32 tests on Windows. Tests verified all three policy
+layouts, compatibility and memory filtering, timing persistence, and weighted
+assignment after a controlled worker delay. The regression suite skipped three
+Compose checks and the optional GPU-provider test. The separate CPU/DirectML
+benchmark verified matching results under all three policies.
 
 ```powershell
 docker compose up --build --wait

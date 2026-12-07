@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.distributed.coordinator import Coordinator
 from app.distributed.integrity import IntegrityError, sha256
+from app.distributed.scheduler import SchedulerName
 from app.execution.api import MAX_REQUEST
 from app.execution.operations import TaskResult, TaskSpec, task_output
 from app.network import local_operator
@@ -23,6 +24,7 @@ class JobInput(BaseModel):
     tasks: list[TaskSpec] = Field(min_length=1, max_length=256)
     mode: Literal["local", "cluster"] = "cluster"
     include_local: bool = True
+    scheduler: SchedulerName = "round_robin"
 
 
 def coordinator(request: Request) -> Coordinator:
@@ -57,7 +59,7 @@ async def submit_job(request: Request, current: Coordinator = Depends(coordinato
         raise HTTPException(422, "Local jobs require the local worker")
     if any(len(task.model_dump_json().encode()) > MAX_REQUEST for task in job.tasks):
         raise HTTPException(413, "Task input too large for worker dispatch")
-    job_id = current.submit(job.tasks, job.include_local, job.mode == "cluster")
+    job_id = current.submit(job.tasks, job.include_local, job.mode == "cluster", job.scheduler)
     return require_job(current, job_id)
 
 

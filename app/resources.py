@@ -11,6 +11,8 @@ import pynvml as nvml
 from fastapi import APIRouter, Request
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
+from app.inference.capability import CapabilityProbe, ModelCapability
+
 router = APIRouter(prefix="/api/v1")
 logger = logging.getLogger("uvicorn.error")
 
@@ -52,6 +54,7 @@ class ResourceSnapshot(BaseModel):
     memory: MemoryResources
     gpu: GPUResources
     active_tasks: int = Field(ge=0)
+    models: list[ModelCapability] = Field(default_factory=list, max_length=64)
 
 
 class ResourceReading(BaseModel):
@@ -69,10 +72,12 @@ class ClusterResources(BaseModel):
 
 
 class ResourceMonitor:
-    def __init__(self, node_id: UUID, interval: float, gpu_enabled: bool):
+    def __init__(self, node_id: UUID, interval: float, gpu_enabled: bool,
+                 capability_probe: CapabilityProbe | None = None):
         self.node_id = node_id
         self.interval = interval
         self.gpu_enabled = gpu_enabled
+        self.capability_probe = capability_probe
         self.nvml_ready = False
         self.active_tasks = 0
         self.snapshot: ResourceSnapshot | None = None
@@ -131,6 +136,7 @@ class ResourceMonitor:
                 utilization_percent=memory.percent,
             ),
             gpu=self.gpu_resources(), active_tasks=self.active_tasks,
+            models=self.capability_probe.collect() if self.capability_probe else [],
         )
 
     async def sample(self) -> None:

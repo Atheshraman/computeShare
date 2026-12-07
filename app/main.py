@@ -29,6 +29,7 @@ from app.execution.api import router as tasks_router
 from app.execution.engine import TaskEngine
 from app.identity import load_node_id
 from app.inference.api import router as models_router
+from app.inference.capability import CapabilityProbe
 from app.network import Network, local_operator, router as network_router
 from app.resources import ResourceMonitor, router as resources_router
 
@@ -88,8 +89,10 @@ def create_app(settings: Settings) -> FastAPI:
             PROTOCOL_VERSION, settings.port,
         )
         app.state.discovery = discovery
+        model_dir = settings.model_dir or (settings.data_dir / "models")
         resources = ResourceMonitor(
             discovery.node.node_id, settings.resource_interval, settings.gpu_monitoring,
+            CapabilityProbe(model_dir, settings.inference_device),
         )
         app.state.resources = resources
         app.state.resource_max_age = settings.resource_max_age
@@ -100,7 +103,7 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.network = network
         tasks = TaskEngine(
             settings.task_concurrency, settings.task_capacity, settings.task_timeout,
-            settings.task_history, resources, settings.model_dir or (settings.data_dir / "models"),
+            settings.task_history, resources, model_dir,
             settings.inference_device,
         )
         app.state.tasks = tasks
@@ -113,7 +116,7 @@ def create_app(settings: Settings) -> FastAPI:
                 cleanup.callback(store.close)
                 cleanup.push_async_callback(tasks.close)
                 worker = Worker(tasks, store)
-                coordinator = Coordinator(store, worker, network)
+                coordinator = Coordinator(store, worker, network, settings.resource_max_age)
                 app.state.job_worker = worker
                 app.state.coordinator = coordinator
                 cleanup.push_async_callback(coordinator.close)
