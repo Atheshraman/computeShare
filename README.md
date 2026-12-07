@@ -2,7 +2,7 @@
 
 ComputeShare is a backend-first LAN computing project. The initial goal is to split
 independent inference inputs across local workers using a temporary job coordinator.
-The current implementation is the Phase 0 development environment and startup probe.
+The current implementation includes the development environment and node lifecycle.
 
 ## Run locally on Windows
 
@@ -17,6 +17,16 @@ With the server running, open [the health endpoint](http://127.0.0.1:8000/api/v1
 The response reports the configured node name and readiness. Uvicorn emits JSON
 lifecycle events to the console. Environment variables take precedence over `.env`.
 
+| Endpoint | Response |
+| --- | --- |
+| `GET /api/v1/health` | Readiness and configured node name |
+| `GET /api/v1/node/info` | Persistent node UUID and configured name |
+| `GET /api/v1/node/status` | Node UUID, status, startup timestamp, and uptime |
+| `GET /api/v1/version` | Application and protocol versions |
+
+The node UUID lives in SQLite under `COMPUTESHARE_DATA_DIR`. Give each instance a
+separate directory and port. API errors use an `error.message` response.
+
 ## Test the backend
 
 ```powershell
@@ -29,6 +39,10 @@ independent HTTP responses and startup logs. The Docker tests run on demand.
 Phase 0 verification on Windows with Python 3.11.16 passed six tests, including
 both process-level tests. Dependency installation and `pip check` passed. Three
 Compose checks are pending because Docker is unavailable on this host.
+
+Phase 1 verification on Windows with Python 3.11.16 passed seven tests. The
+process tests exercised all four endpoints, independent identities, persistence
+across restart, port conflicts, invalid configuration, and graceful shutdown.
 
 ```powershell
 docker compose up --build --wait
