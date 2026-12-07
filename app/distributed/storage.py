@@ -3,7 +3,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from app.distributed.integrity import IntegrityError, TaskAttempt, sha256, validate_result
 from app.execution.engine import TaskRecord
+from app.execution.operations import TaskResult, TaskSpec, task_input
 
 
 def timestamp() -> str:
@@ -49,6 +51,14 @@ class JobStore:
             );
         """)
         with self.db:
+            self.add_columns("jobs", {"expected_tasks": "INTEGER"})
+            self.add_columns("job_tasks", {
+                "attempt_id": "TEXT", "input_sha256": "TEXT", "result_sha256": "TEXT", "accepted_at": "TEXT",
+            })
+            self.add_columns("worker_tasks", {
+                "job_id": "TEXT", "attempt_id": "TEXT", "input_sha256": "TEXT",
+                "result_sha256": "TEXT",
+            })
             self.db.execute(
                 "UPDATE jobs SET status='failed', error='coordinator_restarted', finished_at=? "
                 "WHERE status IN ('queued', 'running')", (timestamp(),),
@@ -62,17 +72,25 @@ class JobStore:
                 "WHERE status IN ('queued', 'running')"
             )
 
-    def create_job(self, job_id: UUID, assignments: list[tuple]) -> None:
+    def add_columns(self, table: str, declarations: dict[str, str]) -> None:
+        existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+        for name, declaration in declarations.items():
+            if name not in existing:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+
+    def create_job(self, job_id: UUID, assignments: list[tuple[TaskAttempt, UUID, TaskSpec]]) -> None:
         with self.db:
             self.db.execute(
-                "INSERT INTO jobs (id, status, created_at) VALUES (?, 'queued', ?)",
-                (str(job_id), timestamp()),
+                "INSERT INTO jobs (id, status, created_at, expected_tasks) VALUES (?, 'queued', ?, ?)",
+                (str(job_id), timestamp(), len(assignments)),
             )
             self.db.executemany(
-                "INSERT INTO job_tasks (id, job_id, position, worker_id, input, status) "
-                "VALUES (?, ?, ?, ?, ?, 'queued')",
-                ((str(task_id), str(job_id), position, str(worker_id), spec.model_dump_json())
-                 for position, (task_id, worker_id, spec) in enumerate(assignments)),
+                "INSERT INTO job_tasks "
+                "(id, job_id, position, worker_id, input, status, attempt_id, input_sha256) "
+                "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
+                ((str(attempt.task_id), str(job_id), position, str(worker_id), spec.model_dump_json(),
+                  str(attempt.attempt_id), attempt.input_sha256)
+                 for position, (attempt, worker_id, spec) in enumerate(assignments)),
             )
 
     def get_job(self, job_id: UUID) -> dict | None:
@@ -89,7 +107,7 @@ class JobStore:
 
     def tasks(self, job_id: UUID) -> list[dict]:
         return [dict(row) for row in self.db.execute(
-            "SELECT id, position, worker_id, status, error FROM job_tasks "
+            "SELECT id, position, worker_id, status, error, attempt_id, input_sha256, result_sha256, accepted_at FROM job_tasks "
             "WHERE job_id=? ORDER BY position", (str(job_id),),
         )]
 
@@ -107,13 +125,53 @@ class JobStore:
         ).fetchall()))
         return {"total": sum(counts.values()), **counts}
 
-    def set_task(self, task_id: UUID, status: str, result=None, error: str | None = None) -> None:
+    def set_task(self, attempt: TaskAttempt, status: str, error: str | None = None) -> None:
         with self.db:
             self.db.execute(
-                "UPDATE job_tasks SET status=?, result=?, error=? "
-                "WHERE id=? AND status IN ('queued', 'running')",
-                (status, result.model_dump_json() if result else None, error, str(task_id)),
+                "UPDATE job_tasks SET status=?, error=? "
+                "WHERE id=? AND job_id=? AND attempt_id=? AND status IN ('queued', 'running')",
+                (status, error, str(attempt.task_id), str(attempt.job_id), str(attempt.attempt_id)),
             )
+
+    def accept_result(self, attempt: TaskAttempt, worker_id: UUID,
+                      result: TaskResult, result_sha256: str) -> bool:
+        encoded = result.model_dump_json()
+        if sha256(encoded) != result_sha256:
+            raise IntegrityError("result_checksum_mismatch")
+        with self.db:
+            row = self.task(attempt.job_id, attempt.task_id)
+            if row is None or row["worker_id"] != str(worker_id):
+                raise IntegrityError("result_identity_mismatch")
+            if row["attempt_id"] != str(attempt.attempt_id):
+                raise IntegrityError("stale_task_attempt")
+            if row["input_sha256"] != attempt.input_sha256 or sha256(row["input"]) != attempt.input_sha256:
+                raise IntegrityError("input_checksum_mismatch")
+            if row["status"] == "completed":
+                if row["result_sha256"] == result_sha256 and row["result"] == encoded:
+                    return False
+                raise IntegrityError("conflicting_task_result")
+            if row["status"] != "running":
+                raise IntegrityError("inactive_task_attempt")
+            validate_result(task_input.validate_json(row["input"]), result)
+            changed = self.db.execute(
+                "UPDATE job_tasks SET status='completed', result=?, result_sha256=?, accepted_at=?, error=NULL "
+                "WHERE id=? AND attempt_id=? AND status='running' "
+                "AND EXISTS (SELECT 1 FROM jobs WHERE id=job_tasks.job_id AND status='running')",
+                (encoded, result_sha256, timestamp(), str(attempt.task_id), str(attempt.attempt_id)),
+            ).rowcount
+            if changed != 1:
+                raise IntegrityError("inactive_task_attempt")
+            return True
+
+    def result_rows(self, job_id: UUID):
+        cursor = self.db.execute(
+            "SELECT id, position, worker_id, attempt_id, input, input_sha256, result, result_sha256 "
+            "FROM job_tasks WHERE job_id=? AND status='completed' ORDER BY position", (str(job_id),),
+        )
+        try:
+            yield from cursor
+        finally:
+            cursor.close()
 
     def start_job(self, job_id: UUID) -> None:
         with self.db:
@@ -136,26 +194,53 @@ class JobStore:
                 )
         return bool(changed)
 
+    def finalize_job(self, job_id: UUID) -> None:
+        with self.db:
+            job = self.get_job(job_id)
+            if job is None or job["status"] != "running":
+                return
+            try:
+                self.verify_result_set(job_id, job["expected_tasks"])
+            except IntegrityError:
+                self.end_job(job_id, "failed", "one_or_more_tasks_failed")
+            else:
+                self.end_job(job_id, "completed")
+
+    def verify_result_set(self, job_id: UUID, expected_tasks: int | None) -> None:
+        progress = self.progress(job_id)
+        total = progress["total"] if expected_tasks is None else expected_tasks
+        if total < 1 or progress["total"] != total or progress["completed"] != total:
+            raise IntegrityError("incomplete_job_results")
+        for position, row in enumerate(self.result_rows(job_id)):
+            if row["position"] != position or row["result"] is None:
+                raise IntegrityError("incomplete_job_results")
+            if expected_tasks is not None and (
+                row["attempt_id"] is None or row["input_sha256"] != sha256(row["input"])
+                or row["result_sha256"] != sha256(row["result"])
+            ):
+                raise IntegrityError("result_checksum_mismatch")
+
     def worker_task(self, task_id: UUID) -> sqlite3.Row | None:
         return self.db.execute(
             "SELECT * FROM worker_tasks WHERE id=?", (str(task_id),),
         ).fetchone()
 
-    def add_worker_task(self, task_id: UUID, owner: UUID, spec: str) -> None:
+    def add_worker_task(self, attempt: TaskAttempt, owner: UUID, spec: str) -> None:
         with self.db:
             self.db.execute(
-                "INSERT INTO worker_tasks (id, owner, input, status) VALUES (?, ?, ?, 'queued')",
-                (str(task_id), str(owner), spec),
+                "INSERT INTO worker_tasks (id, owner, input, status, job_id, attempt_id, input_sha256) "
+                "VALUES (?, ?, ?, 'queued', ?, ?, ?)",
+                (str(attempt.task_id), str(owner), spec, str(attempt.job_id),
+                 str(attempt.attempt_id), attempt.input_sha256),
             )
 
     def finish_worker_task(self, record: TaskRecord) -> None:
+        output = record.result.model_dump_json() if record.result else None
         with self.db:
             self.db.execute(
-                "UPDATE worker_tasks SET status=?, result=?, error=? WHERE id=?",
-                (
-                    record.state.status, record.result.model_dump_json() if record.result else None,
-                    record.state.error, str(record.state.task_id),
-                ),
+                "UPDATE worker_tasks SET status=?, result=?, error=?, result_sha256=? WHERE id=?",
+                (record.state.status, output, record.state.error, sha256(output) if output else None,
+                 str(record.state.task_id)),
             )
 
     def close(self) -> None:

@@ -1,11 +1,14 @@
 import asyncio
+import json
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.distributed.coordinator import Coordinator
+from app.distributed.integrity import IntegrityError, sha256
 from app.execution.api import MAX_REQUEST
 from app.execution.operations import TaskResult, TaskSpec, task_output
 from app.network import local_operator
@@ -83,7 +86,39 @@ async def task_result(job_id: UUID, task_id: UUID, current: Coordinator = Depend
         raise HTTPException(404, "Job task not found")
     if row["status"] != "completed" or row["result"] is None:
         raise HTTPException(409, "Job task has no completed result")
+    if row["attempt_id"] is not None and row["result_sha256"] != sha256(row["result"]):
+        raise HTTPException(409, "Stored task result failed its checksum")
     return task_output.validate_json(row["result"])
+
+
+@router.get("/{job_id}/result")
+async def job_result(job_id: UUID, current: Coordinator = Depends(coordinator)) -> StreamingResponse:
+    job = require_job(current, job_id)
+    if job["status"] != "completed":
+        raise HTTPException(409, "Job has no complete result")
+    expected_tasks = job["expected_tasks"]
+    try:
+        current.store.verify_result_set(job_id, expected_tasks)
+        if expected_tasks is None:
+            for row in current.store.result_rows(job_id):
+                task_output.validate_json(row["result"])
+    except (IntegrityError, ValidationError):
+        raise HTTPException(409, "Stored job results failed validation") from None
+
+    async def body():
+        integrity = "legacy" if expected_tasks is None else "verified"
+        yield f'{{"job_id":"{job_id}","integrity":"{integrity}","results":['
+        for position, row in enumerate(current.store.result_rows(job_id)):
+            metadata = json.dumps({
+                "task_id": row["id"], "position": row["position"], "worker_id": row["worker_id"],
+                "attempt_id": row["attempt_id"], "input_sha256": row["input_sha256"],
+                "result_sha256": row["result_sha256"],
+            })
+            prefix = "," if position else ""
+            yield prefix + metadata[:-1] + ',"result":' + row["result"] + "}"
+        yield "]}"
+
+    return StreamingResponse(body(), media_type="application/json")
 
 
 @router.post("/{job_id}/cancel")

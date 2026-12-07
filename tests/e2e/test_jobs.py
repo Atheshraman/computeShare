@@ -1,3 +1,4 @@
+import hashlib
 import os
 import time
 from collections import Counter
@@ -43,11 +44,24 @@ def check_results(port, job, count, *, offset=0):
         "status": "completed", "total": count, "queued": 0, "running": 0,
         "completed": count, "failed": 0, "cancelled": 0,
     }
+    aggregate = request(port, f"jobs/{job['id']}/result")
+    assert aggregate["job_id"] == job["id"]
+    assert aggregate["integrity"] == "verified"
+    assert len(aggregate["results"]) == count
     for position, task in enumerate(job["tasks"]):
         assert task["position"] == position
         assert request(port, f"jobs/{job['id']}/tasks/{task['id']}/result") == {
             "kind": "math", "value": (position + offset) * 2,
         }
+        entry = aggregate["results"][position]
+        assert (entry["position"], entry["task_id"], entry["attempt_id"]) == (
+            position, task["id"], task["attempt_id"],
+        )
+        value = float((position + offset) * 2)
+        expected = hashlib.sha256(f'{{"kind":"math","value":{value}}}'.encode()).hexdigest()
+        assert entry["result_sha256"] == task["result_sha256"] == expected
+        assert entry["input_sha256"] == task["input_sha256"]
+        assert entry["result"] == {"kind": "math", "value": value}
 
 
 def test_single_worker_job_and_results_survive_restart(tmp_path):

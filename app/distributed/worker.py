@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ValidationError
 
 from app.discovery import Peer
+from app.distributed.integrity import SHA256, TaskAttempt, sha256
 from app.distributed.storage import JobStore
 from app.execution.api import MAX_REQUEST
 from app.execution.engine import ACTIVE_STATES, TaskEngine
@@ -21,7 +22,7 @@ router = APIRouter(prefix="/api/v1/worker/tasks")
 
 class WorkerRequest(BaseModel):
     request_id: UUID
-    task_id: UUID
+    attempt: TaskAttempt
     sender_id: UUID
     receiver_id: UUID
     timestamp: AwareDatetime
@@ -29,10 +30,11 @@ class WorkerRequest(BaseModel):
 
 
 class WorkerResult(BaseModel):
-    task_id: UUID
+    attempt: TaskAttempt
     status: Literal["queued", "running", "completed", "failed", "cancelled", "timed_out"]
     error: str | None = None
     result: TaskResult | None = None
+    result_sha256: SHA256 | None = None
 
 
 class Worker:
@@ -40,43 +42,50 @@ class Worker:
         self.engine = engine
         self.store = store
 
-    def submit(self, task_id: UUID, owner: UUID, spec: TaskSpec) -> WorkerResult:
-        existing = self.store.worker_task(task_id)
+    def submit(self, attempt: TaskAttempt, owner: UUID, spec: TaskSpec) -> WorkerResult:
+        existing = self.store.worker_task(attempt.task_id)
         encoded = spec.model_dump_json()
+        if sha256(encoded) != attempt.input_sha256:
+            raise HTTPException(409, "Worker input checksum mismatch")
         if existing is not None:
             if existing["owner"] != str(owner) or existing["input"] != encoded:
                 raise HTTPException(409, "Worker task identifier is already in use")
-            return self.status(task_id, owner)
-        if task_id in self.engine.records:
+            return self.status(attempt, owner)
+        if attempt.task_id in self.engine.records:
             raise HTTPException(409, "Task identifier is already in use")
         if spec.timeout_seconds is not None and spec.timeout_seconds > self.engine.timeout:
             raise HTTPException(422, "Worker timeout limit exceeded")
         if len(self.engine.runners) >= self.engine.capacity:
             raise HTTPException(429, "Worker queue is full")
-        self.store.add_worker_task(task_id, owner, encoded)
-        self.engine.submit(spec, task_id=task_id, on_finish=self.store.finish_worker_task)
-        return WorkerResult(task_id=task_id, status="queued")
+        self.store.add_worker_task(attempt, owner, encoded)
+        self.engine.submit(spec, task_id=attempt.task_id, on_finish=self.store.finish_worker_task)
+        return WorkerResult(attempt=attempt, status="queued")
 
-    def status(self, task_id: UUID, owner: UUID) -> WorkerResult:
-        row = self.store.worker_task(task_id)
+    def status(self, attempt: TaskAttempt, owner: UUID) -> WorkerResult:
+        row = self.store.worker_task(attempt.task_id)
         if row is None or row["owner"] != str(owner):
             raise HTTPException(404, "Worker task not found")
-        live = self.engine.records.get(task_id)
+        if (row["job_id"], row["attempt_id"], row["input_sha256"]) != (
+            str(attempt.job_id), str(attempt.attempt_id), attempt.input_sha256,
+        ):
+            raise HTTPException(409, "Worker task attempt mismatch")
+        live = self.engine.records.get(attempt.task_id)
         if live is not None and live.state.status in ACTIVE_STATES:
-            return WorkerResult(task_id=task_id, status=live.state.status)
+            return WorkerResult(attempt=attempt, status=live.state.status)
         return WorkerResult(
-            task_id=task_id, status=row["status"], error=row["error"],
+            attempt=attempt, status=row["status"], error=row["error"],
             result=task_output.validate_json(row["result"]) if row["result"] else None,
+            result_sha256=row["result_sha256"],
         )
 
-    async def cancel(self, task_id: UUID, owner: UUID) -> WorkerResult:
-        state = self.status(task_id, owner)
+    async def cancel(self, attempt: TaskAttempt, owner: UUID) -> WorkerResult:
+        state = self.status(attempt, owner)
         if state.status in ACTIVE_STATES:
-            record = self.engine.records[task_id]
+            record = self.engine.records[attempt.task_id]
             runner = self.engine.cancel(record)
             if runner is not None:
                 await asyncio.shield(asyncio.gather(runner, return_exceptions=True))
-            return self.status(task_id, owner)
+            return self.status(attempt, owner)
         return state
 
 
@@ -109,7 +118,7 @@ async def handle(request: Request, operation: Operation, task_id: UUID | None = 
         raise HTTPException(422, "Invalid worker request") from None
     if (
         envelope.operation != operation or envelope.receiver_id != network.discovery.node.node_id
-        or (task_id is not None and envelope.task_id != task_id)
+        or (task_id is not None and envelope.attempt.task_id != task_id)
         or abs((datetime.now(UTC) - envelope.timestamp).total_seconds()) > REPLAY_WINDOW
     ):
         raise HTTPException(409, "Worker request does not match this operation")
@@ -118,11 +127,11 @@ async def handle(request: Request, operation: Operation, task_id: UUID | None = 
             spec = task_input.validate_json(body)
         except ValidationError:
             raise HTTPException(422, "Invalid worker task input") from None
-        result = worker.submit(envelope.task_id, envelope.sender_id, spec)
+        result = worker.submit(envelope.attempt, envelope.sender_id, spec)
     elif operation == "cancel":
-        result = await worker.cancel(envelope.task_id, envelope.sender_id)
+        result = await worker.cancel(envelope.attempt, envelope.sender_id)
     else:
-        result = worker.status(envelope.task_id, envelope.sender_id)
+        result = worker.status(envelope.attempt, envelope.sender_id)
     output = result.model_dump_json().encode()
     return Response(
         output, media_type="application/json",
@@ -150,13 +159,13 @@ class WorkerRejected(Exception):
     pass
 
 
-async def call_worker(network: Network, peer: Peer, task_id: UUID, operation: Operation,
+async def call_worker(network: Network, peer: Peer, attempt: TaskAttempt, operation: Operation,
                       spec: TaskSpec | None = None) -> WorkerResult:
     client = network.client
     if client is None:
         raise WorkerRejected("peer_communication_disabled")
     envelope = WorkerRequest(
-        request_id=uuid4(), task_id=task_id, sender_id=network.discovery.node.node_id,
+        request_id=uuid4(), attempt=attempt, sender_id=network.discovery.node.node_id,
         receiver_id=peer.node_id, timestamp=datetime.now(UTC), operation=operation,
     )
     header = envelope.model_dump_json()
@@ -168,7 +177,7 @@ async def call_worker(network: Network, peer: Peer, task_id: UUID, operation: Op
     }
     path = "/api/v1/worker/tasks"
     if operation != "submit":
-        path += f"/{task_id}"
+        path += f"/{attempt.task_id}"
     if operation == "cancel":
         path += "/cancel"
     try:
@@ -192,8 +201,8 @@ async def call_worker(network: Network, peer: Peer, task_id: UUID, operation: Op
                 ):
                     raise WorkerRejected("invalid_worker_signature")
                 result = WorkerResult.model_validate_json(output)
-                if result.task_id != task_id:
-                    raise WorkerRejected("invalid_worker_response")
+                if result.attempt != attempt:
+                    raise WorkerRejected("result_attempt_mismatch")
                 return result
     except httpx.HTTPStatusError as error:
         raise WorkerRejected(f"worker_rejected_{error.response.status_code}") from None

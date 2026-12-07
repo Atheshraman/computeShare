@@ -4,7 +4,7 @@ ComputeShare is a backend-first LAN computing project. The initial goal is to sp
 independent inference inputs across local workers using a temporary job coordinator.
 The backend includes the development environment, node lifecycle, IPv4 peer
 discovery, authenticated peer communication, hardware resource monitoring, and
-local and distributed task execution.
+local and distributed task execution, and verified job result aggregation.
 
 ## Run locally on Windows
 
@@ -174,7 +174,8 @@ Invoke-RestMethod -Uri "$jobs/$($job.id)/progress"
 | `GET /api/v1/jobs` | List persisted jobs |
 | `GET /api/v1/jobs/{job_id}` | Read ordered task assignments and statuses |
 | `GET /api/v1/jobs/{job_id}/progress` | Count queued, running, completed, failed, and cancelled tasks |
-| `GET /api/v1/jobs/{job_id}/tasks/{task_id}/result` | Fetch one worker result after schema validation |
+| `GET /api/v1/jobs/{job_id}/tasks/{task_id}/result` | Fetch one accepted worker result |
+| `GET /api/v1/jobs/{job_id}/result` | Download the complete result set in input order |
 | `POST /api/v1/jobs/{job_id}/cancel` | Cancel a job and request cancellation of running assignments |
 
 Use `"mode": "local"` for a single-node job, or use `"include_local": false`
@@ -186,13 +187,33 @@ own data directory and persists jobs, assignments, and worker task results in
 The coordinator sends signed requests to `POST /api/v1/worker/tasks`, polls
 `GET /api/v1/worker/tasks/{task_id}`, and uses
 `POST /api/v1/worker/tasks/{task_id}/cancel` to stop worker tasks. Polling replies
-carry the results. A rejected assignment is recorded as failed. On a coordinator
+carry the results. Use the same build on every node so the signed requests and
+responses include the required attempt fields. A rejected assignment is recorded
+as failed. On a coordinator
 restart, unfinished jobs fail explicitly and completed results remain readable.
 Automatic reassignment and restart recovery are planned for Phase 10.
 
 Set `COMPUTESHARE_TEST_100_TASKS=1` when running
 `python -m pytest tests/e2e/test_jobs.py -v` to exercise 100-task jobs in
 both single-node and three-node modes.
+
+### Result verification
+
+Each submitted task has a job UUID, task UUID, attempt UUID, and SHA-256 of its
+validated task JSON. A completed worker reply includes the matching attempt
+and SHA-256 of its UTF-8 result JSON. The coordinator checks both digests and the
+output schema before accepting the result. An exact duplicate counts once.
+The job completes only when every expected position has an accepted result.
+
+The complete result endpoint streams a JSON document whose `results` array
+includes the task, attempt, and worker IDs, input and output digests, and the
+result itself. The array follows the original task order even when workers
+finish out of order. The endpoint returns HTTP 409 for an incomplete or
+corrupted result set. Existing Phase 6 results remain readable and have
+`"integrity": "legacy"` in the aggregate response. New checked sets have
+`"integrity": "verified"`. The digests check data integrity. The reference
+workload tests check computation accuracy against independently calculated
+expected outputs.
 
 ## Test the backend
 
@@ -238,6 +259,13 @@ returned all expected results. Additional checks covered simultaneous jobs,
 restart persistence, no available workers, worker rejection, and cancellation
 on both local and remote workers. Three Compose checks were skipped.
 Cross-device LAN validation remains deferred.
+
+Phase 7 regression passed 26 tests on Windows with Wi-Fi multicast, the live GPU
+comparison, and 100-task jobs enabled. Both single-node and three-node results
+matched the reference values in input order. Integrity tests verified duplicate
+handling, rejection of incorrect task and attempt IDs and bad checksums, incomplete
+result handling, read-time corruption detection, and Phase 6 data migration.
+Three Compose checks were skipped. Cross-device LAN validation remains deferred.
 
 ```powershell
 docker compose up --build --wait

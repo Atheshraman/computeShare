@@ -73,23 +73,27 @@ TaskSpec = Annotated[
 task_input = TypeAdapter(TaskSpec)
 
 
-class MathResult(BaseModel):
+class TaskOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class MathResult(TaskOutput):
     kind: Literal["math"]
     value: FiniteFloat
 
 
-class ChecksumResult(BaseModel):
+class ChecksumResult(TaskOutput):
     kind: Literal["checksum"]
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     size_bytes: int = Field(ge=0, le=MAX_FILE_BYTES)
 
 
-class MatrixResult(BaseModel):
+class MatrixResult(TaskOutput):
     kind: Literal["matrix_multiply"]
     value: Matrix
 
 
-class StatisticsResult(BaseModel):
+class StatisticsResult(TaskOutput):
     kind: Literal["statistics"]
     count: int = Field(ge=1, le=MAX_VALUES)
     minimum: FiniteFloat
