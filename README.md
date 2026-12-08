@@ -1,25 +1,66 @@
 # ComputeShare
 
-ComputeShare is a backend-first LAN computing project. The initial goal is to split
-independent inference inputs across local workers using a temporary job coordinator.
-The backend includes the development environment, node lifecycle, IPv4 peer
-discovery, authenticated peer communication, hardware resource monitoring, and
-local and distributed task execution, verified result aggregation, offline
-image classification, hardware-aware and predictive scheduling, job failure
-recovery, and adaptive worker controls.
+ComputeShare shares computing work across devices on a local network. It includes
+a Python backend and a desktop frontend for managing a local coordinator. You
+can run it on one computer or connect approved peers to share the work. For a
+distributed job, the node receiving the request acts as the
+coordinator. It assigns independent tasks to workers and returns their verified
+results in the original input order. For image classification, each worker runs
+its own copy of ResNet-18 on the images it receives.
+
+## What it does
+
+- Runs arithmetic, SHA-256 checksums, matrix multiplication, and summary
+  statistics. It also classifies images offline once the verified model is cached.
+- Discovers peers using mDNS and supports manual registration by IPv4 address.
+  TLS and per-device pairing protect peer communication.
+- Offers round-robin, equal, hardware-aware, and predictive scheduling. Workers
+  report CPU, RAM, and available GPU telemetry and can pause or limit new work.
+- Reassigns unfinished tasks when a worker goes offline and preserves accepted
+  results so a restarted coordinator can resume an interrupted job.
+
+## Technology stack
+
+| Area | Technologies |
+| --- | --- |
+| Backend and schemas | Python 3.11, FastAPI, Uvicorn, Pydantic |
+| Desktop frontend | Tkinter, ttk, and HTTPX |
+| Discovery and communication | Zeroconf/mDNS, HTTPX, WebSockets, TLS, HMAC-SHA256 |
+| Local state and execution | SQLite, asyncio, separate Python worker processes |
+| Resource monitoring | psutil and NVIDIA NVML |
+| Image classification | ONNX Runtime, ResNet-18, NumPy, and Pillow, with CPU, DirectML, and CUDA runtime options |
+| Predictive scheduling | scikit-learn linear regression and random forest |
+| Testing and development | pytest, Docker Compose, and GitHub Actions |
+
+## Pick a starting point
+
+| Goal | Where to start |
+| --- | --- |
+| Start one backend and run a task | [Run locally on Windows](#run-locally-on-windows), then [run a local task](#run-a-local-task) |
+| Manage a coordinator through a desktop window | [Open the desktop frontend](#open-the-desktop-frontend) |
+| Connect two or more devices | [Discover LAN peers](#discover-lan-peers), [set up TLS and approve devices](#set-up-tls-and-approve-devices), then [run a distributed job](#run-a-distributed-job) |
+| Try offline AI inference | [Classify images with ResNet-18](#classify-images-with-resnet-18) |
+| Run tests or review measured performance | [Test the backend](#test-the-backend) or see the [Phase 14 evaluation](docs/phase14-evaluation.md) |
 
 ## Run locally on Windows
+
+Install Python 3.11, then open PowerShell in the repository root. Create a
+virtual environment and install the dependencies. Copy the example configuration
+when setting up the backend for the first time.
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 .\.venv\Scripts\python.exe -m app.main
 ```
 
 With the server running, open [the health endpoint](http://127.0.0.1:8000/api/v1/health).
 The response reports the configured node name and readiness. Uvicorn emits JSON
 lifecycle events to the console. Environment variables take precedence over `.env`.
+Keep that terminal running while you submit a task from a second PowerShell
+window. The [local task example](#run-a-local-task) multiplies 6 by 7 and shows
+how to retrieve the result. Press Ctrl+C in the server terminal to stop the backend.
 
 | Endpoint | Response |
 | --- | --- |
@@ -30,6 +71,36 @@ lifecycle events to the console. Environment variables take precedence over `.en
 
 The node UUID lives in SQLite under `COMPUTESHARE_DATA_DIR`. Give each instance a
 separate directory and port. API errors use an `error.message` response.
+
+## Open the desktop frontend
+
+Start the backend using the Windows instructions above. In a second PowerShell
+window at the repository root, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.desktop
+```
+
+The desktop app connects to the coordinator on the same computer at
+`127.0.0.1:8000`. Use **Settings** or the `--port` option to select a different
+local port. For an HTTPS coordinator, provide its trusted CA PEM with
+`--ca-file certs/ca.pem` or select it in **Settings**. The coordinator's
+certificate must cover `127.0.0.1`.
+
+| Screen | What you can do |
+| --- | --- |
+| Overview | See coordinator health, CPU and memory utilization, GPU status, and peer telemetry |
+| Devices | See discovered peers, connect to a peer by IPv4 address, and send a peer ping |
+| Jobs | Submit job JSON, inspect progress and task details, cancel jobs, and export completed results |
+| Models | Inspect inference model cache status and train the predictive scheduler |
+| Benchmarks | Compare round-robin and hardware-aware scheduling against a single-node baseline and export the report |
+| Settings | Connect to the local API, pause or resume the local worker, and change its concurrency limit |
+
+For a first run, open **Jobs → Submit JSON** and select
+[`docs/desktop-demo-job.json`](docs/desktop-demo-job.json). Select its row and
+use **Progress** to check completion, then **Export result** to save the output.
+The same file works in **Benchmarks → Run benchmark**. Set up TLS and device
+pairing using the instructions below before trying authenticated peer operations.
 
 ## Discover LAN peers
 

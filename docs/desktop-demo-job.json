@@ -1,0 +1,9 @@
+{
+  "mode": "cluster",
+  "include_local": true,
+  "tasks": [
+    {"kind": "math", "operation": "multiply", "left": 6, "right": 7},
+    {"kind": "math", "operation": "multiply", "left": 8, "right": 9},
+    {"kind": "math", "operation": "multiply", "left": 12, "right": 12}
+  ]
+}
