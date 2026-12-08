@@ -15,6 +15,7 @@ from app.execution.api import MAX_REQUEST
 from app.execution.engine import ACTIVE_STATES, TaskEngine
 from app.execution.operations import TaskResult, TaskSpec, task_input, task_output
 from app.network import REPLAY_WINDOW, SIGNATURE, Network
+from app.security import matches, sign
 
 ENVELOPE_HEADER = "X-ComputeShare-Worker-Request"
 Operation = Literal["submit", "status", "cancel"]
@@ -118,8 +119,8 @@ async def handle(request: Request, operation: Operation, task_id: UUID | None = 
     network: Network = request.app.state.network
     worker: Worker = request.app.state.job_worker
     header = request.headers.get(ENVELOPE_HEADER, "")
-    signature = request.headers.get(SIGNATURE, "")
-    if network.key is None or not header or len(header) > 1024 or len(signature) != 64:
+    peer, key, signature = network.inbound_key(request)
+    if not header or len(header) > 1024:
         raise HTTPException(401, "Worker authentication required")
     payload = bytearray()
     try:
@@ -131,18 +132,22 @@ async def handle(request: Request, operation: Operation, task_id: UUID | None = 
     except TimeoutError:
         raise HTTPException(408, "Worker request timed out") from None
     body = bytes(payload)
-    if not network.authentic(b"worker:request:", signed_request(header, body), signature):
+    if not matches(key, b"worker:request:", signed_request(header, body), signature):
         raise HTTPException(401, "Worker authentication failed")
     try:
         envelope = WorkerRequest.model_validate_json(header)
     except ValidationError:
         raise HTTPException(422, "Invalid worker request") from None
+    if peer is not None and (envelope.sender_id != peer or network.key_for(peer) != key):
+        raise HTTPException(403, "Peer identity mismatch")
     if (
         envelope.operation != operation or envelope.receiver_id != network.discovery.node.node_id
         or (task_id is not None and envelope.attempt.task_id != task_id)
         or abs((datetime.now(UTC) - envelope.timestamp).total_seconds()) > REPLAY_WINDOW
     ):
         raise HTTPException(409, "Worker request does not match this operation")
+    if peer is not None:
+        network.security.nonce("worker", peer, envelope.request_id)
     if operation == "submit":
         if envelope.lease_until is None:
             raise HTTPException(422, "Worker task lease required")
@@ -158,7 +163,7 @@ async def handle(request: Request, operation: Operation, task_id: UUID | None = 
     output = result.model_dump_json().encode()
     return Response(
         output, media_type="application/json",
-        headers={SIGNATURE: network.signature(b"worker:response:" + envelope.request_id.bytes, output)},
+        headers={SIGNATURE: sign(key, b"worker:response:" + envelope.request_id.bytes, output)},
         status_code=202 if operation == "submit" else 200,
     )
 
@@ -185,7 +190,8 @@ class WorkerRejected(Exception):
 async def call_worker(network: Network, peer: Peer, attempt: TaskAttempt, operation: Operation,
                       spec: TaskSpec | None = None, lease_until: float | None = None) -> WorkerResult:
     client = network.client
-    if client is None:
+    key = network.key_for(peer.node_id)
+    if client is None or key is None:
         raise WorkerRejected("peer_communication_disabled")
     envelope = WorkerRequest(
         request_id=uuid4(), attempt=attempt, sender_id=network.discovery.node.node_id,
@@ -193,11 +199,8 @@ async def call_worker(network: Network, peer: Peer, attempt: TaskAttempt, operat
     )
     header = envelope.model_dump_json()
     body = spec.model_dump_json().encode() if spec is not None else b""
-    headers = {
-        ENVELOPE_HEADER: header,
-        SIGNATURE: network.signature(b"worker:request:", signed_request(header, body)),
-        "Content-Type": "application/json",
-    }
+    headers = network.peer_headers(key, b"worker:request:", signed_request(header, body))
+    headers[ENVELOPE_HEADER] = header
     path = "/api/v1/worker/tasks"
     if operation != "submit":
         path += f"/{attempt.task_id}"
@@ -207,7 +210,7 @@ async def call_worker(network: Network, peer: Peer, attempt: TaskAttempt, operat
         async with asyncio.timeout(network.timeout):
             async with client.stream(
                 "GET" if operation == "status" else "POST",
-                f"http://{peer.host}:{peer.port}{path}", headers=headers, content=body,
+                network.url(peer, path), headers=headers, content=body,
             ) as response:
                 if response.status_code == 429:
                     raise WorkerRejected("worker_busy")
@@ -218,8 +221,8 @@ async def call_worker(network: Network, peer: Peer, attempt: TaskAttempt, operat
                         raise WorkerRejected("invalid_worker_response")
                     data.extend(chunk)
                 output = bytes(data)
-                if not network.authentic(
-                    b"worker:response:" + envelope.request_id.bytes,
+                if network.key_for(peer.node_id) != key or not matches(
+                    key, b"worker:response:" + envelope.request_id.bytes,
                     output, response.headers.get(SIGNATURE, ""),
                 ):
                     raise WorkerRejected("invalid_worker_signature")

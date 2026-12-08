@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Literal
 from uuid import UUID, uuid4
@@ -49,6 +50,11 @@ class TaskFailure(Exception):
 
 
 async def execute_in_worker(task: TaskSpec, timeout: float, model_dir: Path, device: str) -> TaskResult:
+    with TemporaryDirectory(prefix="computeshare-worker-") as directory:
+        return await run_isolated(task, timeout, model_dir, device, directory)
+
+
+async def run_isolated(task: TaskSpec, timeout: float, model_dir: Path, device: str, directory: str) -> TaskResult:
     # The fixed worker entry point receives validated JSON through stdin.
     env = {key: value for key, value in os.environ.items() if key.upper() in ("SYSTEMROOT", "WINDIR")}
     env["COMPUTESHARE_WORKER_MODEL_DIR"] = str(model_dir.resolve())
@@ -58,8 +64,9 @@ async def execute_in_worker(task: TaskSpec, timeout: float, model_dir: Path, dev
                     if key.upper() in ("PATH", "CUDA_PATH", "LD_LIBRARY_PATH")})
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-        sys.executable, "-E", "-s", "-m", "app.execution.worker",
-        cwd=WORKER_ROOT, env=env, creationflags=flags,
+        sys.executable, "-I", "-c",
+        "import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module('app.execution.worker', run_name='__main__')",
+        str(WORKER_ROOT), cwd=directory, env=env, creationflags=flags,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     ))

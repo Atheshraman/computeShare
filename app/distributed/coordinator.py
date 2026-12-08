@@ -79,7 +79,7 @@ class Coordinator:
         targets = []
         if policy.include_local and self.network.resources.reading().snapshot.worker_availability.state == "available":
             targets.append((self.node_id, None))
-        if policy.use_peers and self.network.key is not None:
+        if policy.use_peers and self.network.enabled:
             targets.extend(
                 (peer.node_id, peer)
                 for peer in sorted(self.network.discovery.peers.values(), key=lambda item: item.node_id)

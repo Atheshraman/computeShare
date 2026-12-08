@@ -63,11 +63,9 @@ verify that the original UUID returns to `discovered`.
 
 ## Send authenticated peer messages
 
-Set the same randomly generated `COMPUTESHARE_PEER_SECRET` of at least 32
-characters in each participating node's local environment or `.env`. Keep that
-secret within the participating group. On startup, each configured node begins
-probing discovered or manually registered peers. The default heartbeat interval
-is 5 seconds and the default timeout is 2 seconds per attempt.
+Configure TLS and approve the peer on both nodes using the setup below. Each
+node probes its approved discovered or manually registered peers. The default
+heartbeat interval is 5 seconds and the default timeout is 2 seconds per attempt.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -80,19 +78,50 @@ Open the ping endpoint and event stream from loopback on the node running the
 backend. The event stream emits `ready` on connection. Use the peer-state endpoint
 to fetch a snapshot before following live state changes.
 
-Messages and acknowledgements use HMAC-SHA256 authentication with the shared
-secret. Every message includes the sender, receiver, protocol version, UUID,
-timestamp, and payload. Retries reuse the same UUID and body. A receiving process
-deduplicates valid requests within its 60-second timestamp acceptance window.
+Messages and acknowledgements use HMAC-SHA256 with a separate credential for
+each pair. Requests bind the sender, receiver, UUID, timestamp, and operation
+to the signature. TLS mode records accepted UUIDs in SQLite and rejects replays
+after a restart as well as during normal operation.
 Two consecutive failed heartbeat cycles move a known peer through
 `UNREACHABLE` to `OFFLINE`. A successful heartbeat returns it to `AVAILABLE`.
-Use the current HTTP transport on a trusted LAN. TLS and individual device
-credentials are part of Phase 13.
+
+### Set up TLS and approve devices
+
+1. Issue a TLS server certificate for each node from a trusted CA. Include the
+   node's advertised IPv4 address and loopback address as IP subject alternative
+   names. Configure `COMPUTESHARE_TLS_CERT_FILE`, `COMPUTESHARE_TLS_KEY_FILE`, and
+   `COMPUTESHARE_TLS_CA_FILE` with the PEM paths. Start the nodes and use HTTPS
+   with the CA trusted by your client.
+2. Read each node's UUID from `GET /api/v1/node/info`. Generate a distinct random
+   URL-safe token for each pair, for example with Python's
+   `secrets.token_urlsafe(32)`. Share it with the two operators through a trusted
+   channel.
+3. From loopback on each node, call `PUT /api/v1/security/peers/{peer_id}` with
+   the other node's UUID and JSON fields `token` and optional `ttl_seconds`.
+   Use the same pair token on both nodes. Approvals expire after one day by
+   default. Discover the peer or register its address with `POST /api/v1/peers/connect`.
+4. Read approval status at `GET /api/v1/security/peers`. Revoke a credential with
+   `DELETE /api/v1/security/peers/{peer_id}`. Loopback operators can inspect
+   approval, revocation, replay, and request rejection events at
+   `GET /api/v1/security/audit`.
+
+TLS mode verifies peer certificates against the configured CA, checks pair
+credentials on each request, and rate-limits source addresses with
+`COMPUTESHARE_SECURITY_REQUESTS_PER_MINUTE`. The HTTPS setup supplies server
+authentication. Pair credentials supply device authentication. Protect the
+node data directory and private keys with the operating system's access controls.
+Task execution uses a separate Python process and temporary working directory
+under the backend account.
+
+The backend starts in local mode by default. Existing shared-secret test
+clusters require the explicit `COMPUTESHARE_ALLOW_LEGACY_PEER_SECRET=true`
+development setting. For benchmarks against HTTPS, pass `--ca-file` with the
+same CA PEM.
 
 ## Inspect hardware resources
 
-Run these endpoints from the node's loopback interface. Nodes with a shared peer
-secret exchange resource readings in signed heartbeat acknowledgements.
+Run these endpoints from the node's loopback interface. Approved peers
+exchange resource readings in signed heartbeat acknowledgements.
 
 | Endpoint | Response |
 | --- | --- |
@@ -157,7 +186,7 @@ memory for the backend process lifetime.
 
 ## Run a distributed job
 
-Start the participating backends with the same peer secret and confirm the
+Start the participating backends with reciprocal approvals and confirm the
 coordinator sees peers as `AVAILABLE` under `GET /api/v1/network/peers`.
 Submit the job to a coordinator's loopback interface. Each entry in `tasks` is
 an independent Phase 5 operation. The coordinator assigns the entries in input
@@ -398,7 +427,7 @@ is available.
 | `COMPUTESHARE_RETRY_BACKOFF_SECONDS` | 0.25 | Initial delay, doubled on consecutive retries up to five seconds |
 | `COMPUTESHARE_WORKER_WAIT_SECONDS` | 3 | How long a pending task looks for a compatible available worker before failing |
 
-Restart the same coordinator with the same data directory and peer secret to
+Restart the same coordinator with the same data directory and TLS configuration to
 resume an interrupted job. It restores known worker endpoints, confirms them
 through signed heartbeats, and resumes unfinished tasks within the remaining
 retry budget. Previously accepted outputs remain available. A disconnected
@@ -534,6 +563,11 @@ utilization and verified that queued work resumed after load dropped below the
 configured 72.5% threshold and its hysteresis band. The mixed CPU/DirectML
 test passed separately. The regression skipped three Compose checks and the
 optional GPU-provider test. Cross-device LAN validation remains open.
+
+Phase 13 regression passed 47 tests on Windows with five optional checks skipped.
+The TLS tests verified a paired remote job, certificate trust, credential expiry
+and revocation, replay rejection across restart, rate limits, and request bounds.
+Cross-device LAN validation remains open.
 
 ```powershell
 docker compose up --build --wait

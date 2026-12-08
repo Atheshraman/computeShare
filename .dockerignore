@@ -1,6 +1,7 @@
 .git
 .venv
 .computeshare
+certs
 .env
 __pycache__
 .pytest_cache

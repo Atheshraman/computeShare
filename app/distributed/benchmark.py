@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import ssl
 from collections import Counter
 from pathlib import Path
 from statistics import median
@@ -68,10 +69,12 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -
 
 
 def benchmark(port: int, payload: dict, rounds: int, timeout: float,
-              policies: tuple[str, ...] = POLICIES) -> dict:
+              policies: tuple[str, ...] = POLICIES, ca_file: Path | None = None) -> dict:
     report = {name: [] for name in policies}
     reference = None
-    with httpx.Client(base_url=f"http://127.0.0.1:{port}/api/v1", trust_env=False, timeout=15) as client:
+    scheme = "https" if ca_file else "http"
+    tls = ssl.create_default_context(cafile=str(ca_file)) if ca_file else True
+    with httpx.Client(base_url=f"{scheme}://127.0.0.1:{port}/api/v1", verify=tls, trust_env=False, timeout=15) as client:
         if "predictive" in policies:
             status = client.get("/scheduler/model")
             status.raise_for_status()
@@ -98,6 +101,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 11))
     parser.add_argument("--timeout", type=float, default=240)
+    parser.add_argument("--ca-file", type=Path, help="Trusted CA PEM for a TLS coordinator")
     parser.add_argument("--policies", nargs="+", choices=(*POLICIES, "predictive"), default=POLICIES)
     options = parser.parse_args()
     if not 1 <= options.port <= 65535 or not math.isfinite(options.timeout) or options.timeout <= 0:
@@ -105,7 +109,9 @@ def main() -> None:
     if len(set(options.policies)) != len(options.policies):
         parser.error("select each policy at most once")
     job = JobInput.model_validate_json(options.job.read_bytes()).model_dump(mode="json")
-    print(json.dumps(benchmark(options.port, job, options.rounds, options.timeout, tuple(options.policies)), indent=2))
+    print(json.dumps(benchmark(
+        options.port, job, options.rounds, options.timeout, tuple(options.policies), options.ca_file,
+    ), indent=2))
 
 
 if __name__ == "__main__":

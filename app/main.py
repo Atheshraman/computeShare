@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from http.client import HTTPException as PeerHTTPError
@@ -14,7 +15,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.exceptions import HTTPException
 
@@ -35,6 +36,7 @@ from app.inference.capability import CapabilityProbe
 from app.network import Network, local_operator, router as network_router
 from app.resource_policy import WorkerLimits
 from app.resources import ResourceMonitor, router as resources_router
+from app.security import SecurityMiddleware, SecurityStore, router as security_router
 
 APP_VERSION = "0.1.0"
 PROTOCOL_VERSION = "1.0"
@@ -51,6 +53,11 @@ class Settings(BaseSettings):
     data_dir: Path = Path(".computeshare")
     advertise_ip: IPv4Address | None = None
     peer_secret: SecretStr | None = Field(default=None, min_length=32)
+    allow_legacy_peer_secret: bool = False
+    tls_cert_file: Path | None = None
+    tls_key_file: Path | None = None
+    tls_ca_file: Path | None = None
+    security_requests_per_minute: int = Field(default=6000, ge=1, le=60000)
     heartbeat_interval: float = Field(default=5.0, ge=0.25, le=300)
     peer_timeout: float = Field(default=2.0, ge=0.1, le=20)
     resource_interval: float = Field(default=1.0, ge=0.25, le=300)
@@ -79,9 +86,24 @@ class Settings(BaseSettings):
             raise ValueError("advertise_ip must be a private or loopback IPv4 address")
         return value
 
+    @model_validator(mode="after")
+    def validate_peer_transport(self):
+        tls_files = (self.tls_cert_file, self.tls_key_file, self.tls_ca_file)
+        if any(tls_files) and not all(tls_files):
+            raise ValueError("TLS requires a certificate file, key file, and trusted CA file")
+        if all(tls_files) and (self.peer_secret is not None or self.allow_legacy_peer_secret):
+            raise ValueError("TLS pairing and legacy shared secrets must use separate configurations")
+        if self.peer_secret is not None and not self.allow_legacy_peer_secret:
+            raise ValueError("Legacy shared secrets require COMPUTESHARE_ALLOW_LEGACY_PEER_SECRET")
+        return self
+
 
 def create_app(settings: Settings) -> FastAPI:
     logger = logging.getLogger("uvicorn.error")
+    tls_context = None
+    if settings.tls_ca_file:
+        tls_context = ssl.create_default_context(cafile=str(settings.tls_ca_file))
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     def log_event(event: str) -> None:
         logger.info(json.dumps({
@@ -110,7 +132,7 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.resource_max_age = settings.resource_max_age
         network = Network(
             discovery, settings.peer_secret.get_secret_value() if settings.peer_secret else None,
-            settings.heartbeat_interval, settings.peer_timeout, resources,
+            settings.heartbeat_interval, settings.peer_timeout, resources, tls_context,
         )
         app.state.network = network
         tasks = TaskEngine(
@@ -130,6 +152,10 @@ def create_app(settings: Settings) -> FastAPI:
         app.state.tasks = tasks
         try:
             async with AsyncExitStack() as cleanup:
+                security = SecurityStore(settings.data_dir, settings.security_requests_per_minute)
+                cleanup.callback(security.close)
+                app.state.security = security
+                network.security = security
                 cleanup.push_async_callback(discovery.close)
                 cleanup.push_async_callback(resources.close)
                 cleanup.push_async_callback(network.close)
@@ -158,6 +184,8 @@ def create_app(settings: Settings) -> FastAPI:
             log_event("node_stopped")
 
     app = FastAPI(title="ComputeShare", version=APP_VERSION, lifespan=lifespan)
+    app.add_middleware(SecurityMiddleware, hardened=tls_context is not None)
+    app.include_router(security_router)
     app.include_router(network_router)
     app.include_router(tasks_router)
     app.include_router(control_router)
@@ -207,7 +235,7 @@ def create_app(settings: Settings) -> FastAPI:
         return {"app_version": APP_VERSION, "protocol_version": PROTOCOL_VERSION}
 
     def require_local_operator(request: Request) -> None:
-        if not local_operator(request):
+        if not local_operator(request) or request.headers.get("origin"):
             raise HTTPException(403, "Peer registry changes require a local request")
 
     def require_local_resources(request: Request) -> None:
@@ -218,11 +246,13 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(models_router, dependencies=[Depends(require_local_resources)])
 
     @app.get("/api/v1/peers")
-    async def peers() -> list[Peer]:
+    async def peers(request: Request) -> list[Peer]:
+        require_local_operator(request)
         return list(app.state.discovery.peers.values())
 
     @app.get("/api/v1/peers/{node_id}")
-    async def peer_info(node_id: UUID) -> Peer:
+    async def peer_info(node_id: UUID, request: Request) -> Peer:
+        require_local_operator(request)
         peer = app.state.discovery.peers.get(node_id)
         if peer is None:
             raise HTTPException(404, "Peer not found")
@@ -235,7 +265,7 @@ def create_app(settings: Settings) -> FastAPI:
             raise HTTPException(422, "A private or loopback IPv4 address is required")
         discovery = app.state.discovery
         try:
-            node = await asyncio.to_thread(read_node, target, PROTOCOL_VERSION)
+            node = await asyncio.to_thread(read_node, target, PROTOCOL_VERSION, tls_context)
         except IncompatiblePeer:
             raise HTTPException(409, "Incompatible peer protocol") from None
         except (OSError, ValueError, PeerHTTPError):
@@ -260,6 +290,8 @@ def main() -> None:
     uvicorn.run(
         create_app(settings), host=settings.host, port=settings.port,
         proxy_headers=False, ws="websockets-sansio", ws_max_size=4096,
+        ssl_certfile=str(settings.tls_cert_file) if settings.tls_cert_file else None,
+        ssl_keyfile=str(settings.tls_key_file) if settings.tls_key_file else None,
     )
 
 

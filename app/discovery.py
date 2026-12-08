@@ -1,6 +1,7 @@
 import asyncio
 import http.client
 import json
+import ssl
 from ipaddress import IPv4Address, IPv4Network
 from uuid import UUID
 
@@ -36,8 +37,11 @@ class PeerTarget(BaseModel):
     port: int = Field(ge=1, le=65535)
 
 
-def read_node(target: PeerTarget, protocol_version: str) -> NodeIdentity:
-    connection = http.client.HTTPConnection(str(target.host), target.port, timeout=2)
+def read_node(target: PeerTarget, protocol_version: str, tls: ssl.SSLContext | None = None) -> NodeIdentity:
+    if tls is None:
+        connection = http.client.HTTPConnection(str(target.host), target.port, timeout=2)
+    else:
+        connection = http.client.HTTPSConnection(str(target.host), target.port, timeout=2, context=tls)
     try:
         def read(endpoint: str) -> dict:
             connection.request("GET", f"/api/v1/{endpoint}", headers={"Connection": "close"})

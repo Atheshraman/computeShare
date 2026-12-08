@@ -2,6 +2,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -12,13 +13,13 @@ from urllib.request import Request, urlopen
 import pytest
 
 
-def request(port, path, *, method="GET", payload=None):
+def request(port, path, *, method="GET", payload=None, tls=None):
     body = json.dumps(payload).encode() if payload is not None else None
     message = Request(
-        f"http://127.0.0.1:{port}/api/v1/{path}", data=body, method=method,
+        f"{'https' if tls else 'http'}://127.0.0.1:{port}/api/v1/{path}", data=body, method=method,
         headers={"Content-Type": "application/json"},
     )
-    with urlopen(message, timeout=3) as response:
+    with urlopen(message, timeout=3, context=tls) as response:
         return json.load(response) if response.status != 204 else None
 
 
@@ -67,7 +68,8 @@ def run_node(tmp_path, name, *, mdns=False, incompatible=False, port=None, setti
             stderr=subprocess.STDOUT, creationflags=flags,
         )
     try:
-        node = wait_for(lambda: request(port, "node/info"), bool)
+        tls = ssl.create_default_context(cafile=env["COMPUTESHARE_TLS_CA_FILE"]) if "COMPUTESHARE_TLS_CA_FILE" in env else None
+        node = wait_for(lambda: request(port, "node/info", tls=tls), bool)
         if on_process is not None:
             on_process(process)
         yield port, node["node_id"]

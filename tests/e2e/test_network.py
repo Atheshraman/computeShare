@@ -16,6 +16,7 @@ SECRET = "isolated-test-cluster-secret-for-phase-three"
 SIGNATURE = "X-ComputeShare-Signature"
 SETTINGS = {
     "COMPUTESHARE_PEER_SECRET": SECRET,
+    "COMPUTESHARE_ALLOW_LEGACY_PEER_SECRET": "true",
     "COMPUTESHARE_HEARTBEAT_INTERVAL": "0.25",
     "COMPUTESHARE_PEER_TIMEOUT": "0.3",
 }
