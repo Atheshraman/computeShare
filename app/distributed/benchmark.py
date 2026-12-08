@@ -33,7 +33,15 @@ def matching_output(expected: dict, actual: dict) -> bool:
     return True
 
 
-def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -> tuple[dict, list[dict]]:
+def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float, *,
+             system_metrics: bool = False) -> tuple[dict, list[dict]]:
+    samples = []
+    next_sample = 0.0
+    coordinator_id = None
+    if system_metrics:
+        identity = client.get("/node/info")
+        identity.raise_for_status()
+        coordinator_id = identity.json()["node_id"]
     started = monotonic()
     response = client.post("/jobs", json={**payload, "scheduler": policy})
     response.raise_for_status()
@@ -51,15 +59,42 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -
             aggregate = response.json()
             if aggregate["integrity"] != "verified" or len(aggregate["results"]) != len(payload["tasks"]):
                 raise RuntimeError(f"{policy} did not return a complete verified result set")
-            return {
+            tasks = detail.json()["tasks"]
+            outputs = [row["result"] for row in aggregate["results"]]
+            run = {
                 "job_id": job_id, "seconds": elapsed,
                 "assignments": dict(Counter(row["worker_id"] for row in aggregate["results"])),
                 "estimate_sources": dict(Counter(
-                    task.get("estimate_source") or "none" for task in detail.json()["tasks"]
+                    task.get("estimate_source") or "none" for task in tasks
                 )),
-            }, [row["result"] for row in aggregate["results"]]
+            }
+            if system_metrics:
+                errors = [
+                    abs(row["estimated_seconds"] - row["elapsed_seconds"]) for row in tasks
+                    if row["estimated_seconds"] is not None and row["elapsed_seconds"] is not None
+                ]
+                inputs = sum(len(row.get("images_base64", [None])) for row in payload["tasks"])
+                remote_pairs = [
+                    (spec, output) for row, spec, output in zip(tasks, payload["tasks"], outputs, strict=True)
+                    if row["worker_id"] != coordinator_id
+                ]
+                run.update(
+                    inputs=inputs, inputs_per_second=inputs / elapsed,
+                    estimate_mae_seconds=sum(errors) / len(errors) if errors else None,
+                    remote_payload_bytes_estimate=sum(
+                        len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode())
+                        for pair in remote_pairs for item in pair
+                    ),
+                    resource_samples=samples,
+                )
+            return run, outputs
         if progress["status"] not in ("queued", "running"):
             raise RuntimeError(f"{policy} job {job_id} finished as {progress['status']}")
+        if system_metrics and monotonic() >= next_sample:
+            telemetry = client.get("/cluster/resources")
+            telemetry.raise_for_status()
+            samples.append({"seconds_since_submission": monotonic() - started, "nodes": telemetry.json()})
+            next_sample = monotonic() + 1
         sleep(0.1)
     try:
         client.post(f"/jobs/{job_id}/cancel")
@@ -69,7 +104,10 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float) -
 
 
 def benchmark(port: int, payload: dict, rounds: int, timeout: float,
-              policies: tuple[str, ...] = POLICIES, ca_file: Path | None = None) -> dict:
+              policies: tuple[str, ...] = POLICIES, ca_file: Path | None = None, *,
+              system_metrics: bool = False, single_node_baseline: bool = False) -> dict:
+    if single_node_baseline:
+        policies = ("single_node", *policies)
     report = {name: [] for name in policies}
     reference = None
     scheme = "https" if ca_file else "http"
@@ -83,16 +121,23 @@ def benchmark(port: int, payload: dict, rounds: int, timeout: float,
         for index in range(rounds):
             start = index % len(policies)
             for policy in policies[start:] + policies[:start]:
-                sample, outputs = time_job(client, payload, policy, timeout)
+                options = {**payload, "mode": "local", "include_local": True} if policy == "single_node" else payload
+                scheduler = "round_robin" if policy == "single_node" else policy
+                sample, outputs = time_job(client, options, scheduler, timeout, system_metrics=system_metrics)
                 if reference is None:
                     reference = outputs
                 elif not all(matching_output(left, right) for left, right in zip(reference, outputs, strict=True)):
                     raise RuntimeError(f"{policy} returned different outputs in job {sample['job_id']}")
                 report[policy].append(sample)
-    return {
+    result = {
         policy: {"median_seconds": median(run["seconds"] for run in runs), "runs": runs}
         for policy, runs in report.items()
     }
+    if single_node_baseline:
+        baseline = result["single_node"]["median_seconds"]
+        for record in result.values():
+            record["speedup_vs_single_node"] = baseline / record["median_seconds"]
+    return result
 
 
 def main() -> None:
@@ -103,14 +148,19 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=240)
     parser.add_argument("--ca-file", type=Path, help="Trusted CA PEM for a TLS coordinator")
     parser.add_argument("--policies", nargs="+", choices=(*POLICIES, "predictive"), default=POLICIES)
+    parser.add_argument("--system-metrics", action="store_true", help="Sample resource telemetry during jobs")
+    parser.add_argument("--single-node-baseline", action="store_true", help="Include a coordinator-only job")
     options = parser.parse_args()
     if not 1 <= options.port <= 65535 or not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error("port must be valid and timeout must be positive")
     if len(set(options.policies)) != len(options.policies):
         parser.error("select each policy at most once")
     job = JobInput.model_validate_json(options.job.read_bytes()).model_dump(mode="json")
+    if options.single_node_baseline and job["mode"] != "cluster":
+        parser.error("Use a cluster job request when comparing with the single-node baseline")
     print(json.dumps(benchmark(
         options.port, job, options.rounds, options.timeout, tuple(options.policies), options.ca_file,
+        system_metrics=options.system_metrics, single_node_baseline=options.single_node_baseline,
     ), indent=2))
 
 

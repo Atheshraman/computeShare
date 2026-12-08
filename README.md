@@ -356,6 +356,25 @@ DirectML worker in each run.
 
 The physical multi-computer LAN benchmark remains open.
 
+### Run the Phase 14 comparison
+
+Use an approved TLS cluster and a job request with `"mode": "cluster"`.
+Train the predictive scheduler before including it in the comparison.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.distributed.benchmark job.json --port 8000 --ca-file certs/ca.pem --rounds 3 --single-node-baseline --system-metrics --policies round_robin hardware_aware predictive
+```
+
+The command runs the same inputs on the coordinator alone and under each
+distributed policy, verifies output agreement, and reports speedup and
+throughput. The optional resource samples include CPU, RAM, GPU, and peer
+heartbeat round-trip time. Estimated remote payload bytes cover the accepted
+remote tasks' JSON inputs and results. TLS framing, retries, and control
+traffic are outside that estimate.
+
+The recorded Windows measurements and remaining environment checks are in the
+[Phase 14 evaluation report](docs/phase14-evaluation.md).
+
 ### Train and compare the predictive scheduler
 
 Run calibration jobs on the workers and workloads you intend to schedule. The

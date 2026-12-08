@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="246" viewBox="0 0 720 246" role="img" aria-labelledby="title">
+  <title id="title">Median completion time for 100 inputs</title>
+  <rect width="720" height="246" fill="#fff"/>
+  <g font-family="sans-serif" fill="#172b41" font-size="15">
+    <text x="24" y="34" font-size="20" font-weight="bold">Median completion time for 100 inputs</text>
+    <text x="24" y="81">Single node</text>
+    <rect x="170" y="62" width="439" height="25" rx="3" fill="#35627a"/>
+    <text x="619" y="81">8.78 s</text>
+    <text x="24" y="125">Round-robin</text>
+    <rect x="170" y="106" width="319" height="25" rx="3" fill="#35627a"/>
+    <text x="499" y="125">6.37 s</text>
+    <text x="24" y="169">Hardware-aware</text>
+    <rect x="170" y="150" width="413" height="25" rx="3" fill="#35627a"/>
+    <text x="593" y="169">8.25 s</text>
+    <text x="24" y="213">Predictive</text>
+    <rect x="170" y="194" width="314" height="25" rx="3" fill="#35627a"/>
+    <text x="494" y="213">6.28 s</text>
+  </g>
+</svg>
