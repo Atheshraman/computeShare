@@ -74,6 +74,7 @@ def time_job(client: httpx.Client, payload: dict, policy: str, timeout: float, *
             run = {
                 "job_id": job_id, "seconds": elapsed,
                 "assignments": dict(Counter(row["worker_id"] for row in aggregate["results"])),
+                "providers": dict(Counter(output["provider"] for output in outputs if "provider" in output)),
                 "estimate_sources": dict(Counter(
                     task.get("estimate_source") or "none" for task in tasks
                 )),

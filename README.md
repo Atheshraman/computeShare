@@ -105,7 +105,12 @@ pairing using the instructions below before trying authenticated peer operations
 ## Run a custom ONNX model
 
 Use a trusted, self-contained `.onnx` file up to 64 MiB with one float32 input
-tensor and one float32 output tensor. Custom inference currently runs on CPU.
+tensor and one float32 output tensor. CPU is the default. For GPU execution,
+install the appropriate [ONNX Runtime build](#classify-images-with-resnet-18)
+in a separate environment and set `COMPUTESHARE_INFERENCE_DEVICE` to `dml` or
+`cuda` before starting the backend. The GPU worker advertises the model after
+the requested provider loads it successfully. GPU execution requires the
+provider to support the model without CPU fallback.
 Each worker process keeps its most recently used ONNX session loaded for later
 tasks. The first task includes model loading. Repeat the same benchmark to see
 how a warm run compares, and keep the backend running between runs.
@@ -146,6 +151,10 @@ open **Benchmarks → Run benchmark** with the same job file. The report compare
 local-only and cluster runs, checks output agreement, and lists task assignments
 and tasks per second. Use the assignment counts to confirm that both laptops
 participated in the cluster run.
+Export the report to see execution provider counts per run. For a CPU baseline
+and a GPU comparison, keep the coordinator on CPU, configure the peer for GPU,
+and submit separate local-only and peer-only jobs with identical inputs. The
+peer-only result identifies the GPU provider and worker for each task.
 
 ## Discover LAN peers
 
@@ -715,28 +724,3 @@ try {
 }
 ```
 
-## Phase acceptance gates
-
-Every feature needs a test through its normal application entry point, coverage of
-relevant failure cases, and a passing regression suite before advancing. Record the
-environment and results before marking a phase complete.
-
-| Phase | Backend deliverable | End-to-end acceptance gate |
-| --- | --- | --- |
-| 0 | Development environment | Install pinned dependencies and exercise three processes and three Compose containers. |
-| 1 | Node foundation | Verify independent persistent identities, status and version endpoints, port conflicts, and shutdown. |
-| 2 | Peer discovery | Discover two physical LAN computers and verify rejoin, manual connect, and protocol rejection. |
-| 3 | Peer communication | Exchange authenticated messages and verify deduplication, timeout, and reconnection. |
-| 4 | Resource monitoring | Observe utilization and stale reports across CPU-only and GPU-equipped peers. |
-| 5 | Local execution | Submit predefined tasks over HTTP and verify results, cancellation, timeouts, and limits. |
-| 6 | Distributed execution | Run parallel, isolated jobs across physical nodes and exercise unavailable workers and cancellation. |
-| 7 | Result integrity | Compare with a local reference and verify ordering and rejection of corrupt, duplicate, or stale results. |
-| 8 | Image inference | Compare local and distributed ONNX predictions within tolerance and verify offline model reuse. |
-| 9 | Hardware-aware scheduling | Verify compatibility and memory constraints and compare with equal allocation and round-robin. |
-| 10 | Failure recovery | Interrupt workers and restart the coordinator during a job, then verify complete and unique results. |
-| 11 | Predictive scheduling | Evaluate on held-out workloads and exercise deterministic fallback. |
-| 12 | Adaptive resource management | Apply foreground load and verify throttling, pause, and resumption. |
-| 13 | Security hardening | Verify TLS and reject unapproved devices, expired tokens, replay, oversized inputs, and unsupported workloads. |
-| 14 | System evaluation | Record real LAN results for correctness, throughput, recovery time, utilization, and scalability. |
-
-Phase 15, desktop UI and packaging, follows backend acceptance.

@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from app.inference.registry import MODELS, InferenceError
-from app.inference.custom import MAX_MODEL_BYTES
+from app.inference.custom import MAX_MODEL_BYTES, read_model, session_for
 
 
 class ModelCapability(BaseModel):
@@ -68,12 +68,18 @@ class CapabilityProbe:
                     continue
                 version = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 if key not in self.cache or self.cache[key][0] != version:
-                    with path.open("rb") as source:
-                        actual = hashlib.sha256(source.read(MAX_MODEL_BYTES + 1)).hexdigest()
-                    capability = ModelCapability(
-                        model_id=digest, model_version="custom", model_sha256=digest,
-                        labels_sha256="", device="cpu",
-                    ) if actual == digest else None
+                    capability = None
+                    try:
+                        model = read_model(path)
+                        if hashlib.sha256(model).hexdigest() == digest:
+                            if self.device != "cpu":
+                                session_for(model, self.device)
+                            capability = ModelCapability(
+                                model_id=digest, model_version="custom", model_sha256=digest,
+                                labels_sha256="", device=self.device,
+                            )
+                    except (ImportError, ValueError):
+                        pass
                     self.cache[key] = (version, capability)
                 if capability := self.cache[key][1]:
                     available.append(capability)

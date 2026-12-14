@@ -31,7 +31,7 @@ def model_cache(directory: Path, device: str) -> list[dict]:
             continue
         records.append({
             "model_id": path.stem, "model_version": "custom", "model_sha256": path.stem,
-            "requested_device": "cpu", "cache_status": "installed",
+            "requested_device": device, "cache_status": "installed",
         })
     return records
 

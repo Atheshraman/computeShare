@@ -56,6 +56,13 @@ def estimate(spec: TaskSpec, workload: Workload, entry: ClusterResources,
         return None
     utilization = snapshot.cpu.utilization_percent
     acceleration = 1.0
+    if isinstance(spec, OnnxTask):
+        capability = next(item for item in snapshot.models
+                          if item.model_version == "custom" and item.model_sha256 == spec.model_sha256)
+        if capability.device != "cpu" and snapshot.gpu.devices:
+            gpu_utilization = snapshot.gpu.devices[0].utilization_percent
+            if gpu_utilization is not None:
+                utilization = gpu_utilization
     if isinstance(spec, ClassificationTask):
         model = MODELS.get((spec.model_id, spec.model_version))
         if model is None:

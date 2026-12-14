@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from app.distributed.scheduler import MIB, describe
-from app.execution.operations import ClassificationTask, TaskSpec
+from app.execution.operations import ClassificationTask, OnnxTask, TaskSpec
 from app.resource_policy import WorkerAvailability, WorkerLimits
 from app.resources import ResourceMonitor, ResourceSnapshot
 
@@ -25,6 +25,8 @@ def requirement(task: TaskSpec, inference_device: str) -> Reservation:
     vram = 0
     if isinstance(task, ClassificationTask) and inference_device != "cpu":
         vram = (256 + 16 * len(task.images_base64)) * MIB
+    if isinstance(task, OnnxTask) and inference_device != "cpu":
+        vram = 256 * MIB
     return Reservation(ram, vram)
 
 

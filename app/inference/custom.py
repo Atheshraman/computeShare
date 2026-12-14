@@ -10,6 +10,11 @@ from app.execution.operations import MAX_VALUES, OnnxResult, OnnxTask
 from app.inference.registry import InferenceError
 
 MAX_MODEL_BYTES = 64 * 1024 * 1024
+PROVIDERS = {
+    "cpu": "CPUExecutionProvider",
+    "cuda": "CUDAExecutionProvider",
+    "dml": "DmlExecutionProvider",
+}
 
 
 def read_model(path: Path) -> bytes:
@@ -25,13 +30,31 @@ def read_model(path: Path) -> bytes:
     return model
 
 
-def session_for(model: bytes):
+def session_for(model: bytes, device: str = "cpu"):
     import onnxruntime as ort
 
+    provider = PROVIDERS[device]
+    if provider not in ort.get_available_providers():
+        raise InferenceError("inference_device_unavailable")
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
+    if device == "dml":
+        options.enable_mem_pattern = False
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if device != "cpu":
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     # Load from bytes so the worker does not provide a filesystem model path.
-    session = ort.InferenceSession(model, sess_options=options, providers=["CPUExecutionProvider"])
+    try:
+        if device == "cuda":
+            ort.preload_dlls()
+        session = ort.InferenceSession(model, sess_options=options, providers=[provider])
+    except Exception as error:
+        if device != "cpu":
+            raise InferenceError("inference_device_unavailable") from error
+        raise
+    if session.get_providers()[0] != provider:
+        raise InferenceError("inference_device_unavailable")
+    session.disable_fallback()
     inputs, outputs = session.get_inputs(), session.get_outputs()
     if len(inputs) != 1 or len(outputs) != 1 or any(
         tensor.type != "tensor(float)" for tensor in (*inputs, *outputs)
@@ -57,14 +80,14 @@ def install(source: Path, model_dir: Path) -> str:
 
 
 @lru_cache(maxsize=1)
-def verified_session(path: Path, digest: str, file_state):
+def verified_session(path: Path, digest: str, device: str, file_state):
     model = read_model(path)
     if hashlib.sha256(model).hexdigest() != digest:
         raise InferenceError("model_checksum_mismatch")
-    return session_for(model)
+    return session_for(model, device)
 
 
-def infer(task: OnnxTask, model_dir: Path) -> OnnxResult:
+def infer(task: OnnxTask, model_dir: Path, device: str = "cpu") -> OnnxResult:
     import numpy as np
 
     path = model_dir / "custom" / f"{task.model_sha256}.onnx"
@@ -77,7 +100,7 @@ def infer(task: OnnxTask, model_dir: Path) -> OnnxResult:
     try:
         with np.errstate(over="raise"):
             values = np.asarray(task.values, dtype=np.float32).reshape(task.input_shape)
-        session = verified_session(path, task.model_sha256, (
+        session = verified_session(path, task.model_sha256, device, (
             stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
         ))
         output, = session.run(None, {session.get_inputs()[0].name: values})
@@ -88,7 +111,8 @@ def infer(task: OnnxTask, model_dir: Path) -> OnnxResult:
     except Exception as error:
         raise InferenceError("inference_failed") from error
     return OnnxResult(kind=task.kind, model_sha256=task.model_sha256,
-                      output_shape=list(output.shape), values=output.ravel().tolist())
+                      output_shape=list(output.shape), values=output.ravel().tolist(),
+                      provider=PROVIDERS[device])
 
 
 def main():

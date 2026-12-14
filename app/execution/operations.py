@@ -165,6 +165,7 @@ class OnnxResult(TaskOutput):
     model_sha256: str
     output_shape: list[int]
     values: list[FiniteFloat] = Field(max_length=MAX_VALUES)
+    provider: Literal["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"] = "CPUExecutionProvider"
 
 
 TaskResult = Annotated[

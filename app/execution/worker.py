@@ -23,7 +23,8 @@ def run_task(data):
         elif isinstance(task, OnnxTask):
             from app.inference.custom import infer
 
-            result = infer(task, Path(os.environ["COMPUTESHARE_WORKER_MODEL_DIR"]))
+            result = infer(task, Path(os.environ["COMPUTESHARE_WORKER_MODEL_DIR"]),
+                           os.environ["COMPUTESHARE_WORKER_DEVICE"])
         else:
             result = execute(task)
     except InferenceError as error:

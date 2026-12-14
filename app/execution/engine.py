@@ -116,8 +116,9 @@ def decode_result(task: TaskSpec, returncode: int, output: bytes) -> TaskResult:
 
 
 class OnnxWorkers:
-    def __init__(self, model_dir: Path):
+    def __init__(self, model_dir: Path, device: str):
         self.model_dir = model_dir
+        self.device = device
         self.idle = []
         self.directory = None
 
@@ -139,7 +140,7 @@ class OnnxWorkers:
                     if self.directory is None:
                         self.directory = TemporaryDirectory(prefix="computeshare-onnx-")
                     spawn = asyncio.create_task(start_worker(
-                        self.model_dir, "cpu", self.directory.name, "--persistent-onnx",
+                        self.model_dir, self.device, self.directory.name, "--persistent-onnx",
                     ))
                     process = None
                     process = await asyncio.shield(spawn)
@@ -184,7 +185,7 @@ class TaskEngine:
         self.history = history
         self.resources = resources
         self.model_dir = model_dir
-        self.onnx_workers = OnnxWorkers(model_dir)
+        self.onnx_workers = OnnxWorkers(model_dir, inference_device)
         self.inference_device = inference_device
         self.records: dict[UUID, TaskRecord] = {}
         self.runners: dict[UUID, asyncio.Task] = {}
