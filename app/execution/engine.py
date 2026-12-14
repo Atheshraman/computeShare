@@ -8,14 +8,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import perf_counter
 from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ValidationError
 
 from app.execution.admission import ResourceLimitError, WorkerAdmission
-from app.execution.operations import TaskResult, TaskSpec, task_output
+from app.execution.operations import OnnxTask, TaskResult, TaskSpec, task_output
 from app.execution.worker import COMPUTATION_FAILED
 from app.inference.registry import INFERENCE_EXIT_CODES
 from app.resource_policy import WorkerLimits
@@ -54,7 +54,7 @@ async def execute_in_worker(task: TaskSpec, timeout: float, model_dir: Path, dev
         return await run_isolated(task, timeout, model_dir, device, directory)
 
 
-async def run_isolated(task: TaskSpec, timeout: float, model_dir: Path, device: str, directory: str) -> TaskResult:
+async def start_worker(model_dir: Path, device: str, directory: str, *arguments):
     # The fixed worker entry point receives validated JSON through stdin.
     env = {key: value for key, value in os.environ.items() if key.upper() in ("SYSTEMROOT", "WINDIR")}
     env["COMPUTESHARE_WORKER_MODEL_DIR"] = str(model_dir.resolve())
@@ -63,13 +63,17 @@ async def run_isolated(task: TaskSpec, timeout: float, model_dir: Path, device: 
         env.update({key: value for key, value in os.environ.items()
                     if key.upper() in ("PATH", "CUDA_PATH", "LD_LIBRARY_PATH")})
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+    return await asyncio.create_subprocess_exec(
         sys.executable, "-I", "-c",
         "import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module('app.execution.worker', run_name='__main__')",
-        str(WORKER_ROOT), cwd=directory, env=env, creationflags=flags,
+        str(WORKER_ROOT), *arguments, cwd=directory, env=env, creationflags=flags,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    ))
+        stderr=asyncio.subprocess.DEVNULL, limit=512 * 1024,
+    )
+
+
+async def run_isolated(task: TaskSpec, timeout: float, model_dir: Path, device: str, directory: str) -> TaskResult:
+    spawn = asyncio.create_task(start_worker(model_dir, device, directory))
     process = None
     exchange = None
     try:
@@ -92,11 +96,15 @@ async def run_isolated(task: TaskSpec, timeout: float, model_dir: Path, device: 
             await asyncio.gather(exchange, return_exceptions=True)
         if process is not None:
             await process.wait()
-    if process.returncode == COMPUTATION_FAILED:
+    return decode_result(task, process.returncode, output)
+
+
+def decode_result(task: TaskSpec, returncode: int, output: bytes) -> TaskResult:
+    if returncode == COMPUTATION_FAILED:
         raise TaskFailure("computation_failed")
-    if process.returncode in WORKER_INFERENCE_ERRORS:
-        raise TaskFailure(WORKER_INFERENCE_ERRORS[process.returncode])
-    if process.returncode != 0:
+    if returncode in WORKER_INFERENCE_ERRORS:
+        raise TaskFailure(WORKER_INFERENCE_ERRORS[returncode])
+    if returncode != 0:
         raise TaskFailure("worker_failed")
     try:
         result = task_output.validate_json(output)
@@ -105,6 +113,65 @@ async def run_isolated(task: TaskSpec, timeout: float, model_dir: Path, device: 
     if result.kind != task.kind:
         raise TaskFailure("invalid_worker_output")
     return result
+
+
+class OnnxWorkers:
+    def __init__(self, model_dir: Path):
+        self.model_dir = model_dir
+        self.idle = []
+        self.directory = None
+
+    @staticmethod
+    async def stop(process):
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.communicate()
+
+    async def execute(self, task: OnnxTask, timeout: float) -> TaskResult:
+        process = self.idle.pop() if self.idle else None
+        spawn = None
+        try:
+            async with asyncio.timeout(timeout):
+                if process is None or process.returncode is not None:
+                    if self.directory is None:
+                        self.directory = TemporaryDirectory(prefix="computeshare-onnx-")
+                    spawn = asyncio.create_task(start_worker(
+                        self.model_dir, "cpu", self.directory.name, "--persistent-onnx",
+                    ))
+                    process = None
+                    process = await asyncio.shield(spawn)
+                    spawn = None
+                process.stdin.write(task.model_dump_json().encode() + b"\n")
+                await process.stdin.drain()
+                response = await process.stdout.readline()
+                if not response:
+                    raise TaskFailure("worker_failed")
+                code = int(response) if response.strip().isdigit() else 0
+                if not code:
+                    result = decode_result(task, 0, response)
+                if len(self.idle) < 2:
+                    self.idle.append(process)
+                    process = None
+                if code:
+                    return decode_result(task, code, b"")
+                return result
+        finally:
+            if spawn is not None:
+                try:
+                    process = await spawn
+                except OSError:
+                    pass
+            if process is not None:
+                await self.stop(process)
+
+    async def close(self):
+        await asyncio.gather(*(self.stop(process) for process in self.idle))
+        self.idle.clear()
+        if self.directory is not None:
+            self.directory.cleanup()
 
 
 class TaskEngine:
@@ -117,6 +184,7 @@ class TaskEngine:
         self.history = history
         self.resources = resources
         self.model_dir = model_dir
+        self.onnx_workers = OnnxWorkers(model_dir)
         self.inference_device = inference_device
         self.records: dict[UUID, TaskRecord] = {}
         self.runners: dict[UUID, asyncio.Task] = {}
@@ -156,12 +224,14 @@ class TaskEngine:
                 record.state.status = "running"
                 record.state.started_at = datetime.now(UTC)
                 self.resources.active_tasks += 1
-                started_at = monotonic()
+                started_at = perf_counter()
                 try:
-                    record.result = await execute_in_worker(
-                        task, task.timeout_seconds or self.timeout, self.model_dir, self.inference_device,
-                    )
-                    record.execution_seconds = monotonic() - started_at
+                    timeout = task.timeout_seconds or self.timeout
+                    if isinstance(task, OnnxTask):
+                        record.result = await self.onnx_workers.execute(task, timeout)
+                    else:
+                        record.result = await execute_in_worker(task, timeout, self.model_dir, self.inference_device)
+                    record.execution_seconds = perf_counter() - started_at
                 finally:
                     self.resources.active_tasks -= 1
                     self.admission.release(record.state.task_id)
@@ -189,3 +259,4 @@ class TaskEngine:
             if record := self.records.get(task_id):
                 self.cancel(record)
         await asyncio.gather(*(runner for _, runner in runners), return_exceptions=True)
+        await self.onnx_workers.close()

@@ -106,6 +106,9 @@ pairing using the instructions below before trying authenticated peer operations
 
 Use a trusted, self-contained `.onnx` file up to 64 MiB with one float32 input
 tensor and one float32 output tensor. Custom inference currently runs on CPU.
+Each worker process keeps its most recently used ONNX session loaded for later
+tasks. The first task includes model loading. Repeat the same benchmark to see
+how a warm run compares, and keep the backend running between runs.
 Install the same file on each participating laptop from the project folder.
 Use the same environment settings as that laptop's backend so the command
 writes to its model cache.

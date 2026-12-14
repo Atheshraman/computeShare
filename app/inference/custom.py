@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -55,19 +56,35 @@ def install(source: Path, model_dir: Path) -> str:
     return digest
 
 
+@lru_cache(maxsize=1)
+def verified_session(path: Path, digest: str, file_state):
+    model = read_model(path)
+    if hashlib.sha256(model).hexdigest() != digest:
+        raise InferenceError("model_checksum_mismatch")
+    return session_for(model)
+
+
 def infer(task: OnnxTask, model_dir: Path) -> OnnxResult:
     import numpy as np
 
-    model = read_model(model_dir / "custom" / f"{task.model_sha256}.onnx")
-    if hashlib.sha256(model).hexdigest() != task.model_sha256:
-        raise InferenceError("model_checksum_mismatch")
+    path = model_dir / "custom" / f"{task.model_sha256}.onnx"
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        raise InferenceError("model_missing") from None
+    except OSError:
+        raise InferenceError("model_unreadable") from None
     try:
         with np.errstate(over="raise"):
             values = np.asarray(task.values, dtype=np.float32).reshape(task.input_shape)
-        session = session_for(model)
+        session = verified_session(path, task.model_sha256, (
+            stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+        ))
         output, = session.run(None, {session.get_inputs()[0].name: values})
         if output.size > MAX_VALUES or output.ndim > 8 or not np.isfinite(output).all():
             raise ValueError("Output exceeds the supported tensor limits")
+    except InferenceError:
+        raise
     except Exception as error:
         raise InferenceError("inference_failed") from error
     return OnnxResult(kind=task.kind, model_sha256=task.model_sha256,

@@ -10,9 +10,9 @@ from app.inference.registry import INFERENCE_EXIT_CODES, InferenceError
 COMPUTATION_FAILED = 2
 
 
-def main() -> int:
+def run_task(data):
     try:
-        task = task_input.validate_json(sys.stdin.buffer.read())
+        task = task_input.validate_json(data)
         if isinstance(task, ClassificationTask):
             from app.inference.classifier import classify
 
@@ -30,7 +30,22 @@ def main() -> int:
         return INFERENCE_EXIT_CODES.get(str(error), INFERENCE_EXIT_CODES["inference_failed"])
     except (ArithmeticError, ValidationError, ValueError):
         return COMPUTATION_FAILED
-    sys.stdout.buffer.write(result.model_dump_json().encode())
+    return result.model_dump_json().encode()
+
+
+def main() -> int:
+    if sys.argv[-1] == "--persistent-onnx":
+        for line in sys.stdin.buffer:
+            output = run_task(line)
+            if isinstance(output, int):
+                output = str(output).encode("ascii")
+            sys.stdout.buffer.write(output + b"\n")
+            sys.stdout.buffer.flush()
+        return 0
+    output = run_task(sys.stdin.buffer.read())
+    if isinstance(output, int):
+        return output
+    sys.stdout.buffer.write(output)
     return 0
 
 
