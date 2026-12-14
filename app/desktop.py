@@ -362,18 +362,44 @@ class Desktop:
 
     def build_models(self):
         self.toolbar(("Refresh", self.refresh), ("Train scheduler", self.train_scheduler))
-        self.table(("Model", "Version", "Device", "Status"))
+        self.table(("Model", "Version", "Worker", "Device", "Status"))
+        self.grid.column("Model", width=440)
+        self.grid.column("Worker", width=170)
         self.details()
 
     def model_data(self):
-        return self.api.request("/models"), self.api.request("/scheduler/model")
+        return (self.api.request("/models"), self.api.request("/scheduler/model"),
+                self.api.request("/cluster/resources"))
 
     def render_models(self, data):
-        models, predictor = data
-        self.rows((model["model_id"], (
-            model["model_id"], model["model_version"], model["requested_device"], model["cache_status"],
-        )) for model in models)
-        self.display({"inference_models": models, "predictive_scheduler": predictor})
+        models, predictor, cluster = data
+        rows = [(model["model_id"], (
+            model["model_id"], model["model_version"], "This laptop",
+            model["requested_device"], model["cache_status"],
+        )) for model in models if model["model_version"] != "custom"]
+        hashes = {model["model_sha256"] for model in models if model["model_version"] == "custom"}
+        worker_models = {}
+        for worker in cluster:
+            reading = worker["resources"]
+            capabilities = reading["snapshot"]["models"] if reading else []
+            ready = {model["model_sha256"]: model["device"] for model in capabilities
+                     if model["model_version"] == "custom"}
+            hashes.update(ready)
+            worker_models[worker["node_id"]] = ready
+        for worker in cluster:
+            node = worker["node_id"]
+            available = worker_models[node]
+            label = f"{worker['node_name']} ({node[:8]})"
+            for digest in sorted(hashes):
+                state = worker["freshness"]
+                if state == "current":
+                    state = "Verified" if digest in available else "Not verified"
+                rows.append((f"{node}:{digest}", (
+                    digest, "custom", label, available.get(digest, ""), state,
+                )))
+        self.rows(rows)
+        self.display({"inference_models": models, "custom_models_by_worker": worker_models,
+                      "predictive_scheduler": predictor})
 
     def train_scheduler(self):
         self.run("Training predictive scheduler…", partial(self.api.request, "/scheduler/train", "POST"),

@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from app.discovery import Peer
 from app.distributed.integrity import IntegrityError, TaskAttempt, sha256
 from app.distributed.predictive import BYTES_PER_SECOND, TrainedPredictor, features, train
-from app.distributed.scheduler import SchedulerName, Workload, describe, estimate
+from app.distributed.scheduler import SchedulerName, Workload, describe, estimate, model_ready
 from app.distributed.storage import JobStore, timestamp
 from app.distributed.worker import Worker, WorkerRejected, call_worker
 from app.execution.admission import task_fits
@@ -153,16 +153,27 @@ class Coordinator:
 
     def plan(self, specs: list[TaskSpec], workloads: list[Workload],
              targets: list[tuple[UUID, Peer | None]], scheduler: SchedulerName):
-        if scheduler == "round_robin":
-            return [(targets[index % len(targets)], None, None) for index in range(len(specs))]
-        if scheduler == "equal":
-            base, extra = divmod(len(specs), len(targets))
-            return [
-                (target, None, None) for index, target in enumerate(targets)
-                for _ in range(base + (index < extra))
-            ]
-
         readings = {item.node_id: item for item in self.network.cluster_resources(self.max_resource_age)}
+        if scheduler in ("round_robin", "equal"):
+            groups = {}
+            for position, spec in enumerate(specs):
+                eligible = tuple(index for index, (worker, _) in enumerate(targets)
+                                 if model_ready(spec, readings[worker]))
+                if not eligible:
+                    raise HTTPException(503, f"No available worker has the requested ONNX model for task {position}")
+                groups.setdefault(eligible, []).append(position)
+            by_position = {}
+            for eligible, positions in groups.items():
+                if scheduler == "round_robin":
+                    workers = [eligible[index % len(eligible)] for index in range(len(positions))]
+                else:
+                    base, extra = divmod(len(positions), len(eligible))
+                    workers = [worker for index, worker in enumerate(eligible)
+                               for _ in range(base + (index < extra))]
+                by_position.update((position, (targets[worker], None, None))
+                                   for position, worker in zip(positions, workers, strict=True))
+            return [by_position[position] for position in range(len(specs))]
+
         pending = self.store.pending_seconds()
         cutoff = timestamp()
         costs = {}
@@ -235,6 +246,8 @@ class Coordinator:
         input_bytes = len(item.spec.model_dump_json().encode())
         for index, (worker_id, peer) in enumerate(targets):
             entry = readings[worker_id]
+            if not model_ready(item.spec, entry):
+                continue
             if entry.resources is not None and not task_fits(entry.resources.snapshot, item.spec):
                 continue
             seconds = None
@@ -299,6 +312,8 @@ class Coordinator:
             return None
         readings = self.network.cluster_resources(self.max_resource_age)
         entry = next((reading for reading in readings if reading.node_id == item.worker_id), None)
+        if entry is not None and not model_ready(item.spec, entry):
+            return "worker_resources_changed"
         if item.estimated_seconds is not None and (
             entry is None or estimate(item.spec, item.workload, entry, None) is None
         ):

@@ -136,7 +136,10 @@ shape and values below with ones that match your model.
 }
 ```
 
-Refresh **Models** to see the installed hash and use **Jobs → Submit JSON**.
+Refresh **Models** to see the model hash, worker, execution device and verification
+status. ComputeShare schedules custom tasks on workers with current telemetry
+that confirms the requested hash. Update and restart all participating backends
+to enable this check. Use **Jobs → Submit JSON** to submit the workload.
 Results contain the output shape and flattened values. To measure throughput,
 include multiple independent tasks, keep both approved workers available, and
 open **Benchmarks → Run benchmark** with the same job file. The report compares

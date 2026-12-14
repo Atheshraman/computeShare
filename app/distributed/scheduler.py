@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from app.execution.operations import ClassificationTask, ChecksumTask, MatrixTask, StatisticsTask, TaskSpec
+from app.execution.operations import ClassificationTask, ChecksumTask, MatrixTask, OnnxTask, StatisticsTask, TaskSpec
 from app.inference.registry import MODELS
 from app.resources import ClusterResources
 
@@ -17,6 +17,8 @@ class Workload:
 
 
 def describe(spec: TaskSpec) -> Workload:
+    if isinstance(spec, OnnxTask):
+        return Workload(f"onnx:{spec.model_sha256}:{len(spec.values)}", 96 * MIB, 0.05)
     if isinstance(spec, ClassificationTask):
         count = len(spec.images_base64)
         return Workload(f"{spec.model_id}:{spec.model_version}:{count}", (384 + 8 * count) * MIB, 0.14 * count)
@@ -36,9 +38,18 @@ def describe(spec: TaskSpec) -> Workload:
     return Workload("math", 96 * MIB, 0.001)
 
 
+def model_ready(spec: TaskSpec, entry: ClusterResources) -> bool:
+    if not isinstance(spec, OnnxTask):
+        return True
+    return entry.freshness == "current" and entry.resources is not None and any(
+        model.model_version == "custom" and model.model_sha256 == spec.model_sha256
+        for model in entry.resources.snapshot.models
+    )
+
+
 def estimate(spec: TaskSpec, workload: Workload, entry: ClusterResources,
              measured_seconds: float | None) -> float | None:
-    if entry.freshness != "current" or entry.resources is None:
+    if entry.freshness != "current" or entry.resources is None or not model_ready(spec, entry):
         return None
     snapshot = entry.resources.snapshot
     if snapshot.memory.available_bytes < workload.memory_bytes:
