@@ -1,7 +1,9 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from app.execution.operations import ClassificationTask, ChecksumTask, MatrixTask, OnnxTask, StatisticsTask, TaskSpec
+from app.execution.operations import (
+    ClassificationTask, ChecksumTask, MatrixTask, OnnxTask, StatisticsTask, TaskSpec, TrainingTask,
+)
 from app.inference.registry import MODELS
 from app.resources import ClusterResources
 
@@ -17,6 +19,10 @@ class Workload:
 
 
 def describe(spec: TaskSpec) -> Workload:
+    if isinstance(spec, TrainingTask):
+        rows, columns = len(spec.train), len(spec.train[0].features)
+        return Workload(f"logistic:{rows}:{columns}:{spec.epochs}", 96 * MIB,
+                        rows * columns * spec.epochs / 20_000_000)
     if isinstance(spec, OnnxTask):
         return Workload(f"onnx:{spec.model_sha256}:{len(spec.values)}", 96 * MIB, 0.05)
     if isinstance(spec, ClassificationTask):

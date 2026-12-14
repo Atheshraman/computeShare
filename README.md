@@ -144,7 +144,21 @@ shape and values below with ones that match your model.
 Refresh **Models** to see the model hash, worker, execution device and verification
 status. ComputeShare schedules custom tasks on workers with current telemetry
 that confirms the requested hash. Update and restart all participating backends
-to enable this check. Use **Jobs → Submit JSON** to submit the workload.
+to enable this check.
+
+Use **Jobs → Submit ONNX batch** to pick a verified model and choose **This laptop**,
+**Cluster**, or **Peers only**. Then select a JSON file containing an array of
+1–256 input tensors. Each tensor needs its shape and flattened row-major values.
+For a model that accepts shape `[1, 2]`, a two-task input file looks like this:
+
+```json
+[
+  {"shape": [1, 2], "values": [0.25, 0.75]},
+  {"shape": [1, 2], "values": [1.0, 2.0]}
+]
+```
+
+Use **Jobs → Submit JSON** if you already have a complete job file.
 Results contain the output shape and flattened values. To measure throughput,
 include multiple independent tasks, keep both approved workers available, and
 open **Benchmarks → Run benchmark** with the same job file. The report compares
@@ -155,6 +169,36 @@ Export the report to see execution provider counts per run. For a CPU baseline
 and a GPU comparison, keep the coordinator on CPU, configure the peer for GPU,
 and submit separate local-only and peer-only jobs with identical inputs. The
 peer-only result identifies the GPU provider and worker for each task.
+
+## Run training experiments
+
+Open **Training** and enter comma-separated learning rates and the epoch count.
+Choose where to run the experiments and select
+[`docs/training-demo-dataset.json`](docs/training-demo-dataset.json) or your own
+dataset. The built-in binary logistic regression template accepts JSON
+`train` and `validation` arrays. Each row has a numeric `features` array and
+an integer `label` of 0 or 1. Each split must contain both classes, with up to
+256 rows per split and 16 features per row. Use separate examples for training
+and validation. Workers receive the dataset with each experiment.
+
+Each submitted learning rate runs as an independent CPU task. Update and
+restart participating backends before submitting a training job. In **Training**,
+click **Refresh** to see worker assignments, validation loss, and accuracy.
+The app ranks runs by lowest validation loss, then highest validation accuracy.
+You can reopen a completed experiment by its job ID.
+
+To enable **Export best ONNX**, install the export dependency on the computer
+running the desktop app:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install onnx==1.23.2
+```
+
+Export the selected experiment's best result, then install the exported file on
+each inference worker using the [custom model commands](#run-a-custom-onnx-model).
+Refresh **Models** to verify the hash. For inference, use shape
+`[row_count, feature_count]` with the original feature values. The output shape
+is `[row_count, 1]` with a probability for class 1 per row.
 
 ## Discover LAN peers
 

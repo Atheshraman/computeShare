@@ -9,11 +9,59 @@ from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from uuid import UUID
 
 import httpx
 
-from app.distributed.api import JobInput
+from app.distributed.api import MAX_JOB_BYTES, JobInput
 from app.distributed.benchmark import benchmark
+from app.execution.operations import TrainingResult
+
+JOB_TARGETS = {
+    "This laptop": ("local", True),
+    "Cluster": ("cluster", True),
+    "Peers only": ("cluster", False),
+}
+
+
+def onnx_job_from_file(path: Path, digest: str, target: str) -> JobInput:
+    with path.open("rb") as source:
+        data = source.read(MAX_JOB_BYTES + 1)
+    if len(data) > MAX_JOB_BYTES:
+        raise ValueError("The tensor file exceeds the job size limit.")
+    tensors = json.loads(data)
+    if not isinstance(tensors, list) or not 1 <= len(tensors) <= 256:
+        raise ValueError("The tensor file must contain a JSON array of 1–256 tensors.")
+    tasks = []
+    for index, tensor in enumerate(tensors, start=1):
+        if not isinstance(tensor, dict) or tensor.keys() != {"shape", "values"}:
+            raise ValueError(f"Tensor {index} needs exactly the shape and values fields.")
+        tasks.append({
+            "kind": "onnx_inference", "model_sha256": digest,
+            "input_shape": tensor["shape"], "values": tensor["values"],
+        })
+    mode, include_local = JOB_TARGETS[target]
+    return JobInput.model_validate({"tasks": tasks, "mode": mode, "include_local": include_local})
+
+
+class OnnxJobDialog(simpledialog.Dialog):
+    def __init__(self, parent, hashes):
+        self.hashes = hashes
+        super().__init__(parent, title="Submit ONNX batch")
+
+    def body(self, master):
+        ttk.Label(master, text="Verified model SHA-256").grid(row=0, column=0, sticky="w", padx=8, pady=5)
+        self.model = ttk.Combobox(master, values=self.hashes, state="readonly", width=66)
+        self.model.grid(row=0, column=1, padx=8, pady=5)
+        self.model.current(0)
+        ttk.Label(master, text="Run on").grid(row=1, column=0, sticky="w", padx=8, pady=5)
+        self.target = ttk.Combobox(master, values=tuple(JOB_TARGETS), state="readonly", width=20)
+        self.target.grid(row=1, column=1, sticky="w", padx=8, pady=5)
+        self.target.current(1)
+        return self.model
+
+    def apply(self):
+        self.result = self.model.get(), self.target.get()
 
 
 class CoordinatorAPI:
@@ -48,6 +96,51 @@ class CoordinatorAPI:
         job = JobInput.model_validate_json(path.read_bytes())
         return self.request("/jobs", "POST", job.model_dump(mode="json"))
 
+    def verified_onnx_models(self):
+        return sorted({
+            model["model_sha256"]
+            for worker in self.request("/cluster/resources")
+            if worker["freshness"] == "current" and worker["resources"] is not None
+            for model in worker["resources"]["snapshot"]["models"]
+            if model["model_version"] == "custom"
+        })
+
+    def submit_onnx_file(self, path, digest, target):
+        job = onnx_job_from_file(path, digest, target)
+        return self.request("/jobs", "POST", job.model_dump(mode="json"))
+
+    def submit_training(self, path, rates, epochs, target):
+        with path.open("rb") as file:
+            data = file.read(MAX_JOB_BYTES + 1)
+        if len(data) > MAX_JOB_BYTES:
+            raise ValueError("The dataset exceeds the job size limit.")
+        dataset = json.loads(data)
+        if not isinstance(dataset, dict) or dataset.keys() != {"train", "validation"}:
+            raise ValueError("The dataset needs exactly the train and validation arrays.")
+        mode, include_local = JOB_TARGETS[target]
+        job = JobInput.model_validate({
+            "mode": mode, "include_local": include_local,
+            "tasks": [{"kind": "train_logistic", "epochs": epochs, "learning_rate": rate, **dataset}
+                      for rate in rates],
+        })
+        if len(job.model_dump_json().encode()) > MAX_JOB_BYTES:
+            raise ValueError("The dataset and run settings exceed the job size limit.")
+        return self.request("/jobs", "POST", job.model_dump(mode="json"))
+
+    def training_report(self, job_id):
+        job = self.request(f"/jobs/{job_id}")
+        if job["status"] != "completed":
+            return job, []
+        result = self.request(f"/jobs/{job_id}/result")
+        runs = result["results"]
+        if result["integrity"] != "verified" or not runs or any(
+            run["result"]["kind"] != "train_logistic" for run in runs
+        ):
+            raise ValueError("Select a completed training job with verified results.")
+        return job, sorted(runs, key=lambda run: (
+            run["result"]["validation_loss"], -run["result"]["validation_accuracy"], run["position"],
+        ))
+
     def benchmark_file(self, path, rounds):
         job = JobInput.model_validate_json(path.read_bytes())
         if job.mode != "cluster":
@@ -63,6 +156,7 @@ SCREENS = {
     "Devices": "Discovered peers and their latest network and resource status.",
     "Jobs": "Submit workloads, inspect progress, and export completed results.",
     "Models": "Installed inference models and the predictive scheduler state.",
+    "Training": "Compare independent binary classification runs on a labeled dataset.",
     "Benchmarks": "Compare scheduler timings and check that their outputs agree.",
     "Settings": "Local API connection and worker resource limits.",
 }
@@ -81,6 +175,8 @@ class Desktop:
         self.generation = 0
         self.pending = False
         self.report = None
+        self.training_job_id = None
+        self.training_winner = None
         self.inflight = SimpleQueue()
         self.executor = ThreadPoolExecutor(max_workers=1)
         root.title("ComputeShare")
@@ -234,6 +330,11 @@ class Desktop:
         }
         if self.view in actions:
             self.run("Loading…", *actions[self.view])
+        elif self.view == "Training":
+            if self.training_job_id:
+                self.load_training_report()
+            else:
+                self.status.set("Choose a labeled dataset to start training.")
         elif self.report is not None:
             self.render_report(self.report)
         else:
@@ -302,7 +403,8 @@ class Desktop:
 
     def build_jobs(self):
         self.toolbar(("Refresh", self.refresh), ("Submit JSON", self.submit_job),
-                     ("Progress", partial(self.job_action, "/progress")),
+                     ("Submit ONNX batch", self.submit_onnx_batch))
+        self.toolbar(("Progress", partial(self.job_action, "/progress")),
                      ("Cancel job", self.cancel_job), ("Export result", self.export_job))
         self.table(("Job ID", "Status", "Scheduler"))
         self.grid.column("Job ID", width=285)
@@ -320,6 +422,22 @@ class Desktop:
         path = self.select_job_file()
         if path:
             self.run("Submitting job…", partial(self.api.submit_file, path), self.job_changed)
+
+    def submit_onnx_batch(self):
+        self.run("Checking verified ONNX models…", self.api.verified_onnx_models, self.choose_onnx_batch)
+
+    def choose_onnx_batch(self, hashes):
+        if not hashes:
+            self.status.set("No custom ONNX models are verified by an available worker. Check Models.")
+            return
+        selection = OnnxJobDialog(self.root, hashes).result
+        if selection is None:
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Choose JSON input tensors",
+                                          filetypes=[("Tensor JSON", "*.json")])
+        if path:
+            self.run("Submitting ONNX batch…", partial(self.api.submit_onnx_file, Path(path), *selection),
+                     self.job_changed)
 
     def job_changed(self, job):
         self.display(job)
@@ -405,6 +523,97 @@ class Desktop:
         self.run("Training predictive scheduler…", partial(self.api.request, "/scheduler/train", "POST"),
                  lambda _: self.refresh())
 
+    def build_training(self):
+        form = ttk.Frame(self.page)
+        form.pack(fill="x", pady=(0, 10))
+        self.training_rates = tk.StringVar(value="0.01, 0.1, 0.5")
+        self.training_epochs = tk.StringVar(value="100")
+        self.training_target = tk.StringVar(value="Cluster")
+        fields = (("Learning rates", self.training_rates), ("Epochs", self.training_epochs))
+        ttk.Label(form, text="Template").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        ttk.Label(form, text="Binary logistic regression").grid(row=0, column=1, sticky="w")
+        for row, (label, value) in enumerate(fields, start=1):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(form, textvariable=value, width=30).grid(row=row, column=1, sticky="w")
+        ttk.Label(form, text="Run on").grid(row=3, column=0, sticky="w")
+        ttk.Combobox(form, textvariable=self.training_target, values=tuple(JOB_TARGETS),
+                     state="readonly").grid(row=3, column=1, sticky="w")
+        self.toolbar(("Choose dataset and train", self.submit_training),
+                     ("Refresh", self.load_training_report), ("Open job ID", self.open_training_job),
+                     ("Export best ONNX", self.export_training))
+        self.table(("Learning rate", "Epochs", "Validation loss", "Accuracy", "Worker"))
+        self.details()
+
+    def submit_training(self):
+        try:
+            rates = [float(value) for value in self.training_rates.get().split(",")]
+            epochs = int(self.training_epochs.get())
+            if not 1 <= len(rates) <= 16 or not all(0.0001 <= r <= 2 for r in rates):
+                raise ValueError("Enter 1–16 comma-separated rates from 0.0001 to 2.")
+            if not 1 <= epochs <= 500:
+                raise ValueError("Enter 1–500 epochs.")
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Choose labeled dataset",
+                                          filetypes=[("Dataset JSON", "*.json")])
+        if path:
+            self.run("Submitting training runs…", partial(
+                self.api.submit_training, Path(path), rates, epochs, self.training_target.get(),
+            ), lambda job: self.show_training_job(job["id"]))
+
+    def open_training_job(self):
+        job_id = simpledialog.askstring("Open training job", "Job ID", parent=self.root)
+        if job_id:
+            try:
+                self.show_training_job(str(UUID(job_id.strip())))
+            except ValueError:
+                self.status.set("Enter a valid job UUID.")
+
+    def show_training_job(self, job_id):
+        self.training_job_id = job_id
+        self.training_winner = None
+        self.rows([])
+        self.load_training_report()
+
+    def load_training_report(self):
+        if self.training_job_id is None:
+            self.status.set("Submit a training job or open one by ID.")
+            return
+        self.run("Reading training runs…", partial(self.api.training_report, self.training_job_id),
+                 self.render_training)
+
+    def render_training(self, report):
+        job, runs = report
+        self.rows((run["task_id"], (
+            run["result"]["learning_rate"], run["result"]["epochs"],
+            f'{run["result"]["validation_loss"]:.5f}', f'{run["result"]["validation_accuracy"]:.1%}',
+            run["worker_id"],
+        )) for run in runs)
+        self.training_winner = TrainingResult.model_validate(runs[0]["result"]) if runs else None
+        if runs:
+            self.grid.selection_set(runs[0]["task_id"])
+            self.status.set("Best run selected by lowest validation loss.")
+        self.display({"job_id": job["id"], "status": job["status"],
+                      "runs": runs or job.get("tasks", [])})
+
+    def save_training_model(self, path, winner):
+        from app.training import export_onnx
+
+        path.write_bytes(export_onnx(winner))
+        return path
+
+    def export_training(self):
+        if self.training_winner is None:
+            self.status.set("Load a completed training job to export its best model.")
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".onnx",
+                                          initialfile="logistic.onnx", filetypes=[("ONNX", "*.onnx")])
+        if path:
+            self.run("Exporting the best model…",
+                     partial(self.save_training_model, Path(path), self.training_winner),
+                     lambda saved: self.status.set(f"Saved {saved}"))
+
     def build_benchmarks(self):
         self.toolbar(("Run benchmark", self.run_benchmark), ("Export report", self.export_report))
         self.table(("Policy", "Median seconds", "Tasks/sec", "Speedup", "Runs"))
@@ -468,6 +677,8 @@ class Desktop:
     def use_connection(self, api, availability):
         self.api = api
         self.report = None
+        self.training_job_id = None
+        self.training_winner = None
         self.display(availability)
         self.status.set(f"Connected to {api.url}")
 

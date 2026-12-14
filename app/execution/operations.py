@@ -103,8 +103,36 @@ class OnnxTask(TaskInput):
         return self
 
 
+Feature = Annotated[float, Field(ge=-1_000_000, le=1_000_000, allow_inf_nan=False)]
+FeatureRow = Annotated[list[Feature], Field(min_length=1, max_length=16)]
+
+
+class LabeledRow(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    features: FeatureRow
+    label: int = Field(ge=0, le=1)
+
+
+class TrainingTask(TaskInput):
+    kind: Literal["train_logistic"]
+    train: list[LabeledRow] = Field(min_length=2, max_length=256)
+    validation: list[LabeledRow] = Field(min_length=2, max_length=256)
+    learning_rate: float = Field(ge=0.0001, le=2)
+    epochs: int = Field(ge=1, le=500)
+
+    @model_validator(mode="after")
+    def validate_dataset(self):
+        width = len(self.train[0].features)
+        for rows in (self.train, self.validation):
+            if {row.label for row in rows} != {0, 1}:
+                raise ValueError("Training and validation each need examples from both classes")
+            if any(len(row.features) != width for row in rows):
+                raise ValueError("All examples must have the same feature count")
+        return self
+
+
 TaskSpec = Annotated[
-    MathTask | ChecksumTask | MatrixTask | StatisticsTask | ClassificationTask | OnnxTask,
+    MathTask | ChecksumTask | MatrixTask | StatisticsTask | ClassificationTask | OnnxTask | TrainingTask,
     Field(discriminator="kind"),
 ]
 task_input = TypeAdapter(TaskSpec)
@@ -168,8 +196,18 @@ class OnnxResult(TaskOutput):
     provider: Literal["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"] = "CPUExecutionProvider"
 
 
+class TrainingResult(TaskOutput):
+    kind: Literal["train_logistic"]
+    learning_rate: float = Field(ge=0.0001, le=2)
+    epochs: int = Field(ge=1, le=500)
+    validation_loss: FiniteFloat = Field(ge=0)
+    validation_accuracy: float = Field(ge=0, le=1)
+    weights: list[FiniteFloat] = Field(min_length=1, max_length=16)
+    bias: FiniteFloat
+
+
 TaskResult = Annotated[
-    MathResult | ChecksumResult | MatrixResult | StatisticsResult | ClassificationResult | OnnxResult,
+    MathResult | ChecksumResult | MatrixResult | StatisticsResult | ClassificationResult | OnnxResult | TrainingResult,
     Field(discriminator="kind"),
 ]
 task_output = TypeAdapter(TaskResult)
