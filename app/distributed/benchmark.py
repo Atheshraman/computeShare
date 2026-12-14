@@ -15,6 +15,16 @@ POLICIES = ("round_robin", "equal", "hardware_aware")
 
 
 def matching_output(expected: dict, actual: dict) -> bool:
+    if expected["kind"] != actual["kind"]:
+        return False
+    if expected["kind"] == "onnx_inference":
+        return (
+            expected["model_sha256"] == actual["model_sha256"]
+            and expected["output_shape"] == actual["output_shape"]
+            and len(expected["values"]) == len(actual["values"])
+            and all(math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-6)
+                    for a, b in zip(expected["values"], actual["values"]))
+        )
     if expected["kind"] != "image_classification":
         return expected == actual
     metadata = ("kind", "model_id", "model_version", "model_sha256", "labels_sha256")
@@ -133,6 +143,8 @@ def benchmark(port: int, payload: dict, rounds: int, timeout: float,
         policy: {"median_seconds": median(run["seconds"] for run in runs), "runs": runs}
         for policy, runs in report.items()
     }
+    for record in result.values():
+        record["tasks_per_second"] = len(payload["tasks"]) / record["median_seconds"]
     if single_node_baseline:
         baseline = result["single_node"]["median_seconds"]
         for record in result.values():

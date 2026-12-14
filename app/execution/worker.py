@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from app.execution.operations import ClassificationTask, execute, task_input
+from app.execution.operations import ClassificationTask, OnnxTask, execute, task_input
 from app.inference.registry import INFERENCE_EXIT_CODES, InferenceError
 
 COMPUTATION_FAILED = 2
@@ -20,6 +20,10 @@ def main() -> int:
                 task, Path(os.environ["COMPUTESHARE_WORKER_MODEL_DIR"]),
                 os.environ["COMPUTESHARE_WORKER_DEVICE"],
             )
+        elif isinstance(task, OnnxTask):
+            from app.inference.custom import infer
+
+            result = infer(task, Path(os.environ["COMPUTESHARE_WORKER_MODEL_DIR"]))
         else:
             result = execute(task)
     except InferenceError as error:

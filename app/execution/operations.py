@@ -90,8 +90,21 @@ class ClassificationTask(TaskInput):
         return images
 
 
+class OnnxTask(TaskInput):
+    kind: Literal["onnx_inference"]
+    model_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    input_shape: list[Annotated[int, Field(ge=1, le=MAX_VALUES)]] = Field(max_length=8)
+    values: list[FiniteFloat] = Field(min_length=1, max_length=MAX_VALUES)
+
+    @model_validator(mode="after")
+    def validate_shape(self):
+        if math.prod(self.input_shape) != len(self.values):
+            raise ValueError("Input shape does not match the number of values")
+        return self
+
+
 TaskSpec = Annotated[
-    MathTask | ChecksumTask | MatrixTask | StatisticsTask | ClassificationTask,
+    MathTask | ChecksumTask | MatrixTask | StatisticsTask | ClassificationTask | OnnxTask,
     Field(discriminator="kind"),
 ]
 task_input = TypeAdapter(TaskSpec)
@@ -147,8 +160,15 @@ class ClassificationResult(TaskOutput):
     predictions: list[ImagePrediction] = Field(min_length=1, max_length=MAX_IMAGE_BATCH)
 
 
+class OnnxResult(TaskOutput):
+    kind: Literal["onnx_inference"]
+    model_sha256: str
+    output_shape: list[int]
+    values: list[FiniteFloat] = Field(max_length=MAX_VALUES)
+
+
 TaskResult = Annotated[
-    MathResult | ChecksumResult | MatrixResult | StatisticsResult | ClassificationResult,
+    MathResult | ChecksumResult | MatrixResult | StatisticsResult | ClassificationResult | OnnxResult,
     Field(discriminator="kind"),
 ]
 task_output = TypeAdapter(TaskResult)

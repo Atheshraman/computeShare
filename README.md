@@ -102,6 +102,45 @@ use **Progress** to check completion, then **Export result** to save the output.
 The same file works in **Benchmarks → Run benchmark**. Set up TLS and device
 pairing using the instructions below before trying authenticated peer operations.
 
+## Run a custom ONNX model
+
+Use a trusted, self-contained `.onnx` file up to 64 MiB with one float32 input
+tensor and one float32 output tensor. Custom inference currently runs on CPU.
+Install the same file on each participating laptop from the project folder.
+Use the same environment settings as that laptop's backend so the command
+writes to its model cache.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.inference.custom C:\path\to\model.onnx
+```
+
+Copy the printed SHA-256 into each task in your job JSON. Each task supplies one
+tensor as a shape and a flat, row-major list of values. Replace the sample
+shape and values below with ones that match your model.
+
+```json
+{
+  "mode": "cluster",
+  "include_local": true,
+  "tasks": [
+    {
+      "kind": "onnx_inference",
+      "model_sha256": "<64-character SHA-256>",
+      "input_shape": [1, 2],
+      "values": [0.25, 0.75]
+    }
+  ]
+}
+```
+
+Refresh **Models** to see the installed hash and use **Jobs → Submit JSON**.
+Results contain the output shape and flattened values. To measure throughput,
+include multiple independent tasks, keep both approved workers available, and
+open **Benchmarks → Run benchmark** with the same job file. The report compares
+local-only and cluster runs, checks output agreement, and lists task assignments
+and tasks per second. Use the assignment counts to confirm that both laptops
+participated in the cluster run.
+
 ## Discover LAN peers
 
 On each participating computer, set `COMPUTESHARE_HOST` and

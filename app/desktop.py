@@ -381,7 +381,7 @@ class Desktop:
 
     def build_benchmarks(self):
         self.toolbar(("Run benchmark", self.run_benchmark), ("Export report", self.export_report))
-        self.table(("Policy", "Median seconds", "Speedup", "Runs"))
+        self.table(("Policy", "Median seconds", "Tasks/sec", "Speedup", "Runs"))
         self.details()
 
     def run_benchmark(self):
@@ -398,7 +398,7 @@ class Desktop:
         self.report = report
 
     def render_report(self, report):
-        self.rows((name, (name, f'{record["median_seconds"]:.3f}',
+        self.rows((name, (name, f'{record["median_seconds"]:.3f}', f'{record["tasks_per_second"]:.2f}',
                           f'{record["speedup_vs_single_node"]:.2f}×', len(record["runs"])))
                   for name, record in report.items())
         self.display(report)
